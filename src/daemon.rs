@@ -4,6 +4,7 @@
 //!   * `initialize`, `tools/list`, `prompts/list`, `resources/list` and
 //!     `resources/templates/list` are answered from the cache;
 //!   * `ping` is answered here; notifications are dropped.
+//!
 //! The first other request starts the connection's own real server, repeats the
 //! client's `initialize` to it, and from then on bytes pass through unchanged.
 //! After `idle_timeout` with no traffic and no request in flight the real
@@ -18,13 +19,12 @@ use crate::cache::{valid_name, Cache, LIST_METHODS};
 use crate::log::log;
 use crate::paths::Paths;
 use crate::server::{self, encode, Server, Spec};
+use crate::transport::{self, Listener, Pending, Stream};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -33,6 +33,11 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_DAEMON_IDLE_SECS: u64 = 600;
 const DEFAULT_UPDATE_CHECK_SECS: u64 = 30;
+
+/// Sent instead of a server name by `mcp-lazy update`: stop taking connections,
+/// let a new daemon (the new binary) take over, finish the current sessions, exit.
+pub const RETIRE: &str = "@retire";
+static RETIRING: AtomicBool = AtomicBool::new(false);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -69,8 +74,7 @@ fn with_list_changed(mut init: Value) -> Value {
 }
 
 fn load_spec(paths: &Paths, name: &str) -> Result<Spec, String> {
-    let text =
-        fs::read_to_string(&paths.config).map_err(|e| format!("cannot read {}: {e}", paths.config.display()))?;
+    let text = fs::read_to_string(&paths.config).map_err(|e| format!("cannot read {}: {e}", paths.config.display()))?;
     let all: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", paths.config.display()))?;
     let v = all.get(name).ok_or_else(|| format!("no server named {name:?} in {}", paths.config.display()))?;
     Spec::from_json(v)
@@ -95,7 +99,7 @@ struct Session {
     d: Arc<Daemon>,
     name: String,
     spec: Mutex<Spec>,
-    writer: Mutex<UnixStream>,
+    writer: Mutex<Stream>,
     live: Mutex<Option<Live>>,
     /// The client's `initialize` params, repeated to every real server start.
     init_params: Mutex<Option<Value>>,
@@ -171,8 +175,7 @@ impl Session {
     fn start(self: &Arc<Self>) -> Result<(), String> {
         let params = lock(&self.init_params).clone().ok_or("not initialized")?;
         let spec = lock(&self.spec).clone();
-        let (mut srv, mut out) =
-            server::spawn(&spec).map_err(|e| format!("cannot start `{}`: {e}", spec.command))?;
+        let (mut srv, mut out) = server::spawn(&spec).map_err(|e| format!("cannot start `{}`: {e}", spec.command))?;
         if let Err(e) = server::handshake(&mut srv, &mut out, &params) {
             srv.finish();
             return Err(e);
@@ -283,7 +286,7 @@ impl Session {
         false
     }
 
-    fn run(self: &Arc<Self>, mut reader: BufReader<UnixStream>) {
+    fn run(self: &Arc<Self>, mut reader: BufReader<Stream>) {
         loop {
             let mut raw = Vec::new();
             match reader.read_until(b'\n', &mut raw) {
@@ -361,13 +364,25 @@ impl Session {
     }
 }
 
-fn handle(conn: UnixStream, d: Arc<Daemon>) {
+fn handle(conn: Pending, d: Arc<Daemon>) {
     let result = (|| -> Result<(), String> {
-        let writer = conn.try_clone().map_err(|e| e.to_string())?;
+        let conn = conn.open()?;
+        let mut writer = conn.try_clone().map_err(|e| e.to_string())?;
         let mut reader = BufReader::new(conn);
         let mut name = String::new();
         reader.read_line(&mut name).map_err(|e| e.to_string())?;
         let name = name.trim().to_string();
+        if name.is_empty() {
+            return Ok(()); // closed without asking for anything (such as the wake-up below)
+        }
+        if name == RETIRE {
+            log!("asked to retire: no new connections; finishing the open ones");
+            RETIRING.store(true, Ordering::SeqCst);
+            let _ = writer.write_all(b"ok\n");
+            // Wake the accept loop so it sees the flag.
+            let _ = transport::connect(&d.paths);
+            return Ok(());
+        }
         if !valid_name(&name) {
             return Err(format!("invalid server name {name:?}"));
         }
@@ -407,7 +422,11 @@ pub fn run() -> Result<(), String> {
     let paths = Paths::new()?;
     let runtime = paths.runtime_dir();
     if !runtime.exists() {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(&runtime).map_err(|e| e.to_string())?;
+        let mut b = fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&runtime).map_err(|e| e.to_string())?;
     }
     fs::create_dir_all(&paths.cache_dir).map_err(|e| e.to_string())?;
 
@@ -422,10 +441,8 @@ pub fn run() -> Result<(), String> {
         Err(fs::TryLockError::WouldBlock) => return Ok(()), // another daemon is running
         Err(fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", paths.lock.display())),
     }
-    let _ = fs::remove_file(&paths.socket);
-    let listener = UnixListener::bind(&paths.socket).map_err(|e| format!("{}: {e}", paths.socket.display()))?;
-    let _ = fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600));
-    log!("listening on {} (servers: {})", paths.socket.display(), paths.config.display());
+    let listener = Listener::bind(&paths)?;
+    log!("listening on {} (servers: {})", listener.describe(&paths), paths.config.display());
 
     let idle = env_secs("MCP_LAZY_DAEMON_IDLE", DEFAULT_DAEMON_IDLE_SECS);
     let d = Arc::new(Daemon {
@@ -441,15 +458,18 @@ pub fn run() -> Result<(), String> {
             thread::sleep(idle.min(Duration::from_secs(30)).max(Duration::from_millis(200)));
             let a = lock(&d.active);
             if a.0 == 0 && a.1.elapsed() >= idle {
-                let _ = fs::remove_file(&d.paths.socket);
+                // Once retired, the endpoint may already be a newer daemon's.
+                if !RETIRING.load(Ordering::SeqCst) {
+                    transport::remove_endpoint(&d.paths);
+                }
                 log!("no connections for {}s, exiting", idle.as_secs());
                 std::process::exit(0);
             }
         });
     }
 
-    for conn in listener.incoming() {
-        match conn {
+    loop {
+        match listener.accept() {
             Ok(c) => {
                 let mut a = lock(&d.active);
                 a.0 += 1;
@@ -460,7 +480,20 @@ pub fn run() -> Result<(), String> {
             }
             Err(e) => log!("accept: {e}"),
         }
+        if RETIRING.load(Ordering::SeqCst) {
+            break;
+        }
     }
+    // Retired. The lock is still ours, so the endpoint is too: remove it, then
+    // let the next `connect` start a new daemon while these sessions finish.
+    transport::remove_endpoint(&d.paths);
+    drop(listener);
     drop(lockfile);
-    Ok(())
+    loop {
+        if lock(&d.active).0 == 0 {
+            log!("retired; the last session ended, exiting");
+            std::process::exit(0);
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
 }

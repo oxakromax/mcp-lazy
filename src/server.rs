@@ -1,9 +1,9 @@
 //! One real MCP server process, spoken to over its stdin/stdout.
 
+use crate::proc;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -31,10 +31,9 @@ impl Spec {
         let strings = |key: &str| -> Result<Vec<String>, String> {
             match obj.get(key) {
                 None => Ok(Vec::new()),
-                Some(Value::Array(a)) => a
-                    .iter()
-                    .map(|x| x.as_str().map(String::from).ok_or(format!("`{key}` must hold strings")))
-                    .collect(),
+                Some(Value::Array(a)) => {
+                    a.iter().map(|x| x.as_str().map(String::from).ok_or(format!("`{key}` must hold strings"))).collect()
+                }
                 Some(_) => Err(format!("`{key}` must be an array of strings")),
             }
         };
@@ -74,14 +73,10 @@ pub struct Server {
 }
 
 pub fn spawn(spec: &Spec) -> io::Result<(Server, BufReader<ChildStdout>)> {
-    let mut cmd = Command::new(&spec.command);
-    cmd.args(&spec.args)
-        .envs(&spec.env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        // Its own process group: a signal meant for the daemon does not reach it.
-        .process_group(0);
+    let mut cmd = Command::new(proc::program(&spec.command));
+    cmd.args(&spec.args).envs(&spec.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    // Its own process group: a signal meant for the daemon does not reach it.
+    proc::own_process_group(&mut cmd);
     if let Some(dir) = &spec.cwd {
         cmd.current_dir(dir);
     }

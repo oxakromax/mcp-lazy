@@ -6,7 +6,11 @@ mod daemon;
 mod import;
 mod log;
 mod paths;
+mod proc;
 mod server;
+mod sha256;
+mod transport;
+mod update;
 
 use std::env;
 use std::process::ExitCode;
@@ -19,10 +23,13 @@ USAGE:
   mcp-lazy import claude      move Claude Code's stdio servers to mcp-lazy
         [--write] [--only a,b] [--except a,b] [--file PATH]
                               (shows what it would do unless --write)
+  mcp-lazy update             install the newest release
+        [--check] [--version vX.Y.Z] [--force]
   mcp-lazy daemon             the shared daemon (started by `connect` when needed)
   mcp-lazy --version
 
-Servers are defined in $XDG_CONFIG_HOME/mcp-lazy/servers.json:
+Servers are defined in servers.json: $XDG_CONFIG_HOME/mcp-lazy/ (Linux, macOS;
+usually ~/.config/mcp-lazy/) or %APPDATA%\\mcp-lazy\\ (Windows):
   { \"name\": { \"command\": \"...\", \"args\": [], \"env\": {}, \"cwd\": null,
                \"key_files\": [], \"idle_timeout\": 1800 } }
 ";
@@ -31,7 +38,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("connect") if args.len() == 2 => connect::run(&args[1]),
-        Some("daemon") if args.len() == 1 => daemon::run(),
+        Some("daemon") if args.len() == 1 => {
+            update::cleanup_old();
+            daemon::run()
+        }
+        Some("update") => update::run(&args[1..]),
         Some("import") => import::run(&args[1..]),
         Some("--version" | "-V") => {
             println!("mcp-lazy {}", env!("CARGO_PKG_VERSION"));

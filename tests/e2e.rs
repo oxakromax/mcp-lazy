@@ -5,8 +5,10 @@
 
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Read;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -14,10 +16,16 @@ use std::time::{Duration, Instant};
 
 const LAZY: &str = env!("CARGO_BIN_EXE_mcp-lazy");
 const FAKE: &str = env!("CARGO_BIN_EXE_mcp-lazy-fake-server");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
 
 struct World {
     root: PathBuf,
     marker: PathBuf,
+    /// Extra environment for every mcp-lazy process of this test.
+    env: Vec<(String, String)>,
 }
 
 impl World {
@@ -28,7 +36,50 @@ impl World {
             fs::create_dir_all(root.join(d)).unwrap();
         }
         let marker = root.join("starts");
-        World { root, marker }
+        World { root, marker, env: vec![("MCP_LAZY_NO_UPDATE_CHECK".into(), "1".into())] }
+    }
+
+    /// The same, over the loopback TCP transport that Windows uses.
+    fn tcp(test: &str) -> World {
+        let mut w = World::new(test);
+        w.env.push(("MCP_LAZY_TRANSPORT".into(), "tcp".into()));
+        w
+    }
+
+    fn set_env(&mut self, k: &str, v: impl Into<String>) {
+        self.env.retain(|(name, _)| name != k);
+        self.env.push((k.into(), v.into()));
+    }
+
+    /// `mcp-lazy ARGS` (from `exe`) in this world.
+    fn lazy(&self, exe: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(exe);
+        c.args(args)
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env("MCP_LAZY_DAEMON_IDLE", "1")
+            .env("MCP_LAZY_UPDATE_CHECK", "1")
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    /// A raw connection to the daemon, the way `connect` makes it.
+    fn raw(&self) -> Box<dyn ReadWrite> {
+        let endpoint = self.root.join("run/mcp-lazy.endpoint");
+        if let Ok(text) = fs::read_to_string(&endpoint) {
+            let (port, token) = text.trim().split_once(' ').unwrap();
+            let mut s = TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+            writeln!(s, "{token}").unwrap();
+            return Box::new(s);
+        }
+        #[cfg(unix)]
+        return Box::new(std::os::unix::net::UnixStream::connect(self.root.join("run/mcp-lazy.sock")).unwrap());
+        #[cfg(not(unix))]
+        panic!("no endpoint file");
     }
 
     fn servers(&self, servers: Value) {
@@ -48,17 +99,7 @@ impl World {
     }
 
     fn command(&self, name: &str) -> Command {
-        let mut c = Command::new(LAZY);
-        c.args(["connect", name])
-            .env("XDG_CONFIG_HOME", self.root.join("config"))
-            .env("XDG_CACHE_HOME", self.root.join("cache"))
-            .env("XDG_RUNTIME_DIR", self.root.join("run"))
-            .env("MCP_LAZY_DAEMON_IDLE", "1")
-            .env("MCP_LAZY_UPDATE_CHECK", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        c
+        self.lazy(Path::new(LAZY), &["connect", name])
     }
 
     fn client(&self, name: &str) -> Client {
@@ -87,9 +128,9 @@ impl World {
 impl Drop for World {
     fn drop(&mut self) {
         // The daemon exits by itself one second after its last connection.
-        let sock = self.root.join("run/mcp-lazy.sock");
+        let (sock, endpoint) = (self.root.join("run/mcp-lazy.sock"), self.root.join("run/mcp-lazy.endpoint"));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while sock.exists() && Instant::now() < deadline {
+        while (sock.exists() || endpoint.exists()) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(100));
         }
         let _ = fs::remove_dir_all(&self.root);
@@ -169,7 +210,16 @@ fn wait_until(within: Duration, mut f: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn lists_come_from_the_cache_and_the_server_starts_on_first_call() {
-    let w = World::new("lazy");
+    lazy_start(World::new("lazy"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_tcp_transport_works_too() {
+    lazy_start(World::tcp("lazy-tcp"));
+}
+
+fn lazy_start(w: World) {
     w.servers(json!({"fake": w.fake(json!({}))}));
 
     let mut a = w.client("fake");
@@ -238,4 +288,234 @@ fn an_unknown_server_fails_with_a_message() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("closed the connection"), "{err}");
     assert!(w.log().contains("no server named \"nope\""), "{}", w.log());
+}
+
+#[test]
+fn a_wrong_token_is_rejected() {
+    let w = World::tcp("token");
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    let mut c = w.client("fake");
+    c.init();
+    let text = fs::read_to_string(w.root.join("run/mcp-lazy.endpoint")).unwrap();
+    let port: u16 = text.split(' ').next().unwrap().parse().unwrap();
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    writeln!(s, "{}\nfake", "0".repeat(64)).unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    assert!(buf.is_empty());
+    assert!(wait_until(Duration::from_secs(5), || w.log().contains("wrong token")), "{}", w.log());
+    c.close();
+}
+
+#[test]
+fn a_retired_daemon_finishes_its_sessions_and_hands_over() {
+    let w = World::new("retire");
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    let mut a = w.client("fake");
+    a.init();
+
+    let mut r = w.raw();
+    writeln!(r, "@retire").unwrap();
+    let mut answer = String::new();
+    r.read_to_string(&mut answer).unwrap();
+    assert_eq!(answer.trim(), "ok");
+
+    // The open session keeps working on the old daemon...
+    let call = a.request(2, "tools/call", json!({"name": "echo", "arguments": {}}));
+    assert!(call.get("result").is_some(), "{call}");
+    // ...while a new client gets a new daemon.
+    let mut b = w.client("fake");
+    b.init();
+    assert_eq!(b.tool_names(2), ["echo", "sleep"]);
+    assert_eq!(w.log().matches("listening on").count(), 2, "{}", w.log());
+    a.close();
+    assert!(wait_until(Duration::from_secs(5), || w.log().contains("retired; the last session ended")), "{}", w.log());
+    // The old daemon left the new one's endpoint alone: a later client finds it.
+    thread::sleep(Duration::from_millis(1500));
+    let mut c = w.client("fake");
+    c.init();
+    assert_eq!(w.log().matches("listening on").count(), 2, "{}", w.log());
+    c.close();
+    b.close();
+}
+
+// ---- update ----------------------------------------------------------------
+
+fn asset() -> String {
+    format!("mcp-lazy-{}-{}{}", std::env::consts::OS, std::env::consts::ARCH, std::env::consts::EXE_SUFFIX)
+}
+
+fn file_url(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
+}
+
+fn b64(data: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n =
+            (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            out.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// A minisign key for the tests: (public key line, signer).
+struct TestKey(ed25519_dalek::SigningKey);
+
+impl TestKey {
+    const ID: [u8; 8] = *b"mcplazy!";
+
+    fn new() -> TestKey {
+        TestKey(ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]))
+    }
+
+    fn public(&self) -> String {
+        let mut b = b"Ed".to_vec();
+        b.extend(Self::ID);
+        b.extend(self.0.verifying_key().to_bytes());
+        b64(&b)
+    }
+
+    /// A minisign (prehashed) signature file for `data`.
+    fn sign(&self, data: &[u8], trusted: &str) -> String {
+        use blake2::Digest;
+        use ed25519_dalek::Signer;
+        let sig = self.0.sign(&blake2::Blake2b512::digest(data)).to_bytes();
+        let mut line = b"ED".to_vec();
+        line.extend(Self::ID);
+        line.extend(sig);
+        let mut global = sig.to_vec();
+        global.extend(trusted.as_bytes());
+        let global = self.0.sign(&global).to_bytes();
+        format!("untrusted comment: test\n{}\ntrusted comment: {trusted}\n{}\n", b64(&line), b64(&global))
+    }
+}
+
+/// A fake GitHub release of `tag` whose binary for this platform is `payload`.
+fn fake_release(w: &World, tag: &str, payload: &Path, sums: Option<&str>, signed_for: &str) -> PathBuf {
+    use sha2::Digest;
+    let rel = w.root.join("release");
+    fs::create_dir_all(rel.join("api/releases/tags")).unwrap();
+    let bin = rel.join("binary");
+    fs::copy(payload, &bin).unwrap();
+    let hash: String = sha2::Sha256::digest(fs::read(&bin).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
+    let real = format!("{hash}  {}\n", asset());
+    let key = TestKey::new();
+    // The signature always covers the real sums; `sums` replaces the file after signing.
+    fs::write(rel.join("SHA256SUMS.minisig"), key.sign(real.as_bytes(), signed_for)).unwrap();
+    fs::write(rel.join("SHA256SUMS"), sums.unwrap_or(&real)).unwrap();
+    let asset_entry = |name: &str, p: &Path| json!({"name": name, "browser_download_url": file_url(p)});
+    let release = json!({"tag_name": tag, "assets": [
+        asset_entry(&asset(), &bin),
+        asset_entry("SHA256SUMS", &rel.join("SHA256SUMS")),
+        asset_entry("SHA256SUMS.minisig", &rel.join("SHA256SUMS.minisig")),
+    ]});
+    fs::write(rel.join("api/releases/tags").join(tag), release.to_string()).unwrap();
+    fs::write(rel.join("api/releases/latest"), release.to_string()).unwrap();
+    rel.join("api")
+}
+
+/// A copy of mcp-lazy in its own directory, to be updated in place.
+fn installed(w: &World) -> PathBuf {
+    let dir = w.root.join("bin");
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join(format!("mcp-lazy{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(LAZY, &exe).unwrap();
+    exe
+}
+
+fn update_world(test: &str, sums: Option<&str>, signed_for: Option<&str>) -> (World, PathBuf) {
+    let mut w = World::new(test);
+    let tag = format!("v{VERSION}");
+    let api = fake_release(&w, &tag, Path::new(LAZY), sums, signed_for.unwrap_or(&format!("mcp-lazy {tag}")));
+    w.set_env("MCP_LAZY_UPDATE_API", file_url(&api));
+    w.set_env("MCP_LAZY_UPDATE_PUBKEY", TestKey::new().public());
+    let exe = installed(&w);
+    (w, exe)
+}
+
+fn run(c: &mut Command) -> (bool, String) {
+    let out = c.stdin(Stdio::null()).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text)
+}
+
+#[test]
+fn update_installs_a_signed_release_over_the_running_binary() {
+    let (w, exe) = update_world("update-ok", None, None);
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    let mut a = w.client("fake");
+    a.init();
+    let before = fs::metadata(&exe).unwrap().modified().unwrap();
+    thread::sleep(Duration::from_millis(1100));
+
+    let tag = format!("v{VERSION}");
+    let (ok, text) = run(&mut w.lazy(&exe, &["update", "--version", &tag, "--force"]));
+    assert!(ok, "{text}");
+    assert!(text.contains(&format!("installed {tag}")), "{text}");
+    assert!(text.contains("hand over"), "{text}");
+    assert!(fs::metadata(&exe).unwrap().modified().unwrap() > before, "the file was replaced");
+    let (ok, text) = run(&mut w.lazy(&exe, &["--version"]));
+    assert!(ok && text.trim() == format!("mcp-lazy {VERSION}"), "{text}");
+
+    // Without --force, the same version is left alone.
+    let (ok, text) = run(&mut w.lazy(&exe, &["update", "--version", &tag]));
+    assert!(ok && text.contains("up to date"), "{text}");
+    let (ok, text) = run(&mut w.lazy(&exe, &["update", "--check"]));
+    assert!(ok && text.contains("up to date"), "{text}");
+
+    // The session that was open survives the hand-over.
+    let call = a.request(2, "tools/call", json!({"name": "echo", "arguments": {}}));
+    assert!(call.get("result").is_some(), "{call}");
+    a.close();
+}
+
+fn rejected(test: &str, sums: Option<&str>, signed_for: Option<&str>, expect: &str) {
+    let (w, exe) = update_world(test, sums, signed_for);
+    let original = fs::read(&exe).unwrap();
+    let (ok, text) = run(&mut w.lazy(&exe, &["update", "--version", &format!("v{VERSION}"), "--force"]));
+    assert!(!ok, "{text}");
+    assert!(text.contains(expect), "{text}");
+    assert!(fs::read(&exe).unwrap() == original, "the installed binary is untouched");
+    let leftovers: Vec<_> = fs::read_dir(exe.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+}
+
+#[test]
+fn update_rejects_sums_not_signed_by_the_release_key() {
+    let forged = format!("{}  {}\n", "0".repeat(64), asset());
+    rejected("update-forged", Some(&forged), None, "not signed by the release key");
+}
+
+#[test]
+fn update_rejects_a_signature_made_for_another_release() {
+    rejected("update-replay", None, Some("mcp-lazy v0.0.1"), "was signed for");
+}
+
+#[test]
+fn connect_mentions_a_newer_release_once_a_day() {
+    let mut w = World::new("notice");
+    let api = fake_release(&w, "v99.0.0", Path::new(FAKE), None, "mcp-lazy v99.0.0");
+    w.set_env("MCP_LAZY_UPDATE_API", file_url(&api));
+    w.env.retain(|(k, _)| k != "MCP_LAZY_NO_UPDATE_CHECK");
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    let mut c = w.client("fake");
+    c.init();
+    assert!(wait_until(Duration::from_secs(10), || w.log().contains("v99.0.0 is available")), "{}", w.log());
+    c.close();
+
+    // The next connect the same day does not check again.
+    let mut d = w.client("fake");
+    d.init();
+    thread::sleep(Duration::from_millis(500));
+    d.close();
+    assert_eq!(w.log().matches("is available").count(), 1, "{}", w.log());
 }
