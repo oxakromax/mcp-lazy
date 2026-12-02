@@ -16,11 +16,12 @@
 //! A running server is never interrupted; the new version starts after it idles out.
 
 use crate::cache::{valid_name, Cache, LIST_METHODS};
+use crate::hub;
 use crate::log::log;
 use crate::paths::Paths;
 use crate::server::{self, encode, Server, Spec};
 use crate::transport::{self, Listener, Pending, Stream};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -39,11 +40,11 @@ const DEFAULT_UPDATE_CHECK_SECS: u64 = 30;
 pub const RETIRE: &str = "@retire";
 static RETIRING: AtomicBool = AtomicBool::new(false);
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn id_key(id: &Value) -> String {
+pub(crate) fn id_key(id: &Value) -> String {
     serde_json::to_string(id).unwrap_or_default()
 }
 
@@ -73,9 +74,17 @@ fn with_list_changed(mut init: Value) -> Value {
     init
 }
 
-fn load_spec(paths: &Paths, name: &str) -> Result<Spec, String> {
+/// Every entry of servers.json, unparsed.
+pub(crate) fn load_all(paths: &Paths) -> Result<Map<String, Value>, String> {
     let text = fs::read_to_string(&paths.config).map_err(|e| format!("cannot read {}: {e}", paths.config.display()))?;
-    let all: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", paths.config.display()))?;
+    match serde_json::from_str(&text).map_err(|e| format!("{}: {e}", paths.config.display()))? {
+        Value::Object(m) => Ok(m),
+        _ => Err(format!("{}: must be a JSON object", paths.config.display())),
+    }
+}
+
+fn load_spec(paths: &Paths, name: &str) -> Result<Spec, String> {
+    let all = load_all(paths)?;
     let v = all.get(name).ok_or_else(|| format!("no server named {name:?} in {}", paths.config.display()))?;
     Spec::from_json(v)
 }
@@ -88,11 +97,11 @@ struct Live {
     generation: u64,
 }
 
-struct Daemon {
-    paths: Paths,
-    cache: Cache,
+pub(crate) struct Daemon {
+    pub(crate) paths: Paths,
+    pub(crate) cache: Cache,
     active: Mutex<(usize, Instant)>,
-    update_check: Duration,
+    pub(crate) update_check: Duration,
 }
 
 struct Session {
@@ -371,6 +380,11 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
         let mut reader = BufReader::new(conn);
         let mut name = String::new();
         reader.read_line(&mut name).map_err(|e| e.to_string())?;
+        if let Some(selection) = name.strip_prefix(hub::HEADER) {
+            let selection = hub::Selection::from_header(selection)?;
+            hub::serve(Arc::clone(&d), selection, reader, writer);
+            return Ok(());
+        }
         let name = name.trim().to_string();
         if name.is_empty() {
             return Ok(()); // closed without asking for anything (such as the wake-up below)

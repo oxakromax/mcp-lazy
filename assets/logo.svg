@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="t">
+  <title id="t">mcp-lazy</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b2559"/>
+      <stop offset="1" stop-color="#0b1026"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7ef0d4"/>
+      <stop offset="1" stop-color="#34c3a8"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.45" cy="0.62" r="0.5">
+      <stop offset="0" stop-color="#5eead4" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#5eead4" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect width="512" height="512" rx="112" fill="url(#glow)"/>
+
+  <g transform="translate(-22 4)">
+  <!-- cable -->
+  <path d="M222 404 C222 448 168 452 128 470" fill="none" stroke="#34c3a8" stroke-width="26" stroke-linecap="round"/>
+
+  <!-- prongs -->
+  <rect x="172" y="150" width="28" height="74" rx="14" fill="#dbe4f0"/>
+  <rect x="244" y="150" width="28" height="74" rx="14" fill="#dbe4f0"/>
+
+  <!-- plug head -->
+  <rect x="118" y="208" width="208" height="176" rx="56" fill="url(#body)"/>
+  <rect x="190" y="378" width="64" height="34" rx="14" fill="#2aa891"/>
+  <path d="M150 236 q22 -14 56 -12" fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round" opacity="0.35"/>
+
+  <!-- sleeping face -->
+  <g fill="none" stroke="#0b1026" stroke-width="11" stroke-linecap="round">
+    <path d="M162 290 q20 18 40 0"/>
+    <path d="M242 290 q20 18 40 0"/>
+  </g>
+  <ellipse cx="222" cy="334" rx="11" ry="8" fill="#0b1026"/>
+  <circle cx="158" cy="318" r="13" fill="#ffb3c4" opacity="0.9"/>
+  <circle cx="286" cy="318" r="13" fill="#ffb3c4" opacity="0.9"/>
+
+  <!-- z z Z -->
+  <g fill="none" stroke="#c7b8ff" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M338 182 h30 l-30 32 h30" stroke-width="10" opacity="0.7"/>
+    <path d="M376 120 h40 l-40 44 h40" stroke-width="12" opacity="0.85"/>
+    <path d="M422 50 h50 l-50 56 h50" stroke-width="14"/>
+  </g>
+  </g>
+</svg>

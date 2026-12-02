@@ -3,6 +3,7 @@
 mod cache;
 mod connect;
 mod daemon;
+mod hub;
 mod import;
 mod log;
 mod paths;
@@ -20,6 +21,9 @@ mcp-lazy — start stdio MCP servers only when a tool is actually called
 
 USAGE:
   mcp-lazy connect <name>     what your MCP client runs instead of the server
+  mcp-lazy hub [--only a,b] [--except a,b]
+                              one MCP entry for all servers, tools named
+                              <server>__<tool>; picks up added servers
   mcp-lazy import claude      move Claude Code's stdio servers to mcp-lazy
         [--write] [--only a,b] [--except a,b] [--file PATH]
                               (shows what it would do unless --write)
@@ -38,6 +42,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("connect") if args.len() == 2 => connect::run(&args[1]),
+        Some("hub") => hub::run(&args[1..]),
         Some("daemon") if args.len() == 1 => {
             update::cleanup_old();
             daemon::run()

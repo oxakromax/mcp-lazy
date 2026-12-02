@@ -1,0 +1,910 @@
+//! `mcp-lazy hub`: one MCP entry that offers the servers of servers.json together.
+//!
+//! The client runs `mcp-lazy hub [--only a,b] [--except a,b]`, which connects to
+//! the daemon like `connect` does and asks for a hub session. In that session:
+//!
+//! * Tool and prompt names get their server's prefix: `filesystem__read_file` is
+//!   `read_file` of `filesystem`. Resource URIs and URI templates become
+//!   `mcp-lazy://filesystem/<original URI>`. Requests are routed by that prefix
+//!   and the prefix is removed before they reach the real server.
+//! * `initialize` and the lists are answered from the same cache the daemon
+//!   uses, so nothing runs until a request needs a server. Each server then
+//!   starts on its own, for this session only, and stops after its
+//!   `idle_timeout`, exactly as with `connect`.
+//! * `instructions` are the hub's own paragraph followed by each server's
+//!   instructions under a `## <prefix>` heading.
+//! * servers.json is read again every `MCP_LAZY_UPDATE_CHECK`: an added,
+//!   removed or updated server is announced with `notifications/*/list_changed`.
+//!   A removed server that is in the middle of a call finishes it first.
+
+use crate::cache::{valid_name, LIST_METHODS};
+use crate::connect;
+use crate::daemon::{id_key, load_all, lock, Daemon};
+use crate::log::log;
+use crate::server::{self, encode, Server, Spec};
+use crate::transport::Stream;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::process::ChildStdout;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// First line a hub connection sends to the daemon (server names cannot start with `@`).
+pub const HEADER: &str = "@hub";
+/// Between the server prefix and a tool or prompt name.
+pub const SEP: &str = "__";
+/// Resource URIs become `mcp-lazy://<prefix>/<original URI>`.
+pub const URI_SCHEME: &str = "mcp-lazy://";
+/// Ids of the hub's own requests to a real server.
+const INTERNAL: &str = "mcp-lazy-hub-int-";
+/// Ids the hub gives to requests a real server sends to the client.
+const FORWARDED: &str = "mcp-lazy-hub-req-";
+const INTERNAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+const INTRO: &str = "This MCP server (mcp-lazy hub) combines several MCP servers. \
+Every tool and prompt name starts with the name of the server it belongs to and two underscores: \
+`files__read` is the `read` tool of the `files` server. Every resource URI starts with \
+`mcp-lazy://<server>/`. The servers' own instructions follow, one section per server; \
+where they name a tool, prompt or resource, add that server's prefix.";
+
+/// Which servers of servers.json the hub offers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Selection {
+    only: Option<Vec<String>>,
+    except: Vec<String>,
+}
+
+impl Selection {
+    fn wants(&self, name: &str) -> bool {
+        self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == name)) && !self.except.iter().any(|n| n == name)
+    }
+
+    fn to_json(&self) -> Value {
+        json!({ "only": self.only, "except": self.except })
+    }
+
+    /// The rest of the header line after `@hub`.
+    pub fn from_header(rest: &str) -> Result<Selection, String> {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Ok(Selection::default());
+        }
+        let v: Value = serde_json::from_str(rest).map_err(|e| format!("bad hub header: {e}"))?;
+        let names = |key: &str| -> Option<Vec<String>> {
+            v.get(key)?.as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+        };
+        Ok(Selection { only: names("only"), except: names("except").unwrap_or_default() })
+    }
+}
+
+fn split_list(s: &str) -> Vec<String> {
+    s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+}
+
+/// `mcp-lazy hub [--only a,b] [--except a,b]`: what the MCP client runs.
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut sel = Selection::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) => (f, Some(v.to_string())),
+            None => (a.as_str(), None),
+        };
+        let mut value = || inline.clone().or_else(|| it.next().cloned()).ok_or(format!("{flag} needs a value"));
+        match flag {
+            "--only" => sel.only = Some(split_list(&value()?)),
+            "--except" => sel.except = split_list(&value()?),
+            _ => return Err(format!("unknown argument {a:?}; usage: mcp-lazy hub [--only a,b] [--except a,b]")),
+        }
+    }
+    connect::run_with(&format!("{HEADER} {}\n", sel.to_json()), "hub")
+}
+
+/// A server name as it appears in tool names: `[A-Za-z0-9_-]` only.
+fn prefix_of(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+}
+
+fn wrap_uri(prefix: &str, uri: &str) -> String {
+    format!("{URI_SCHEME}{prefix}/{uri}")
+}
+
+/// `mcp-lazy://<prefix>/<rest>` -> (`prefix`, `rest`).
+fn unwrap_uri(uri: &str) -> Option<(&str, &str)> {
+    uri.strip_prefix(URI_SCHEME)?.split_once('/')
+}
+
+fn wrap_in_place(prefix: &str, v: Option<&mut Value>) {
+    if let Some(v) = v {
+        if let Some(s) = v.as_str() {
+            *v = Value::String(wrap_uri(prefix, s));
+        }
+    }
+}
+
+/// Give list items their server's prefix.
+fn prefix_item(prefix: &str, method: &str, mut item: Value) -> Value {
+    match method {
+        "tools/list" | "prompts/list" => {
+            if let Some(n) = item.get("name").and_then(Value::as_str) {
+                item["name"] = Value::String(format!("{prefix}{SEP}{n}"));
+            }
+        }
+        "resources/list" => wrap_in_place(prefix, item.get_mut("uri")),
+        _ => wrap_in_place(prefix, item.get_mut("uriTemplate")),
+    }
+    item
+}
+
+/// Resource links and embedded resources in a content item.
+fn prefix_content(prefix: &str, c: &mut Value) {
+    match c.get("type").and_then(Value::as_str) {
+        Some("resource_link") => wrap_in_place(prefix, c.get_mut("uri")),
+        Some("resource") => wrap_in_place(prefix, c.pointer_mut("/resource/uri")),
+        _ => {}
+    }
+}
+
+/// Make URIs in a real server's answer point back through the hub.
+fn prefix_result(prefix: &str, method: &str, result: &mut Value) {
+    let each = |v: Option<&mut Value>, f: &mut dyn FnMut(&mut Value)| {
+        if let Some(a) = v.and_then(Value::as_array_mut) {
+            a.iter_mut().for_each(f);
+        }
+    };
+    match method {
+        "resources/read" => each(result.get_mut("contents"), &mut |c| wrap_in_place(prefix, c.get_mut("uri"))),
+        "tools/call" => each(result.get_mut("content"), &mut |c| prefix_content(prefix, c)),
+        "prompts/get" => each(result.get_mut("messages"), &mut |m| {
+            if let Some(c) = m.get_mut("content") {
+                prefix_content(prefix, c);
+            }
+        }),
+        _ => {}
+    }
+}
+
+struct Live {
+    server: Server,
+    /// Client requests sent to this server and not answered yet.
+    in_flight: HashSet<String>,
+    last: Instant,
+    generation: u64,
+}
+
+struct BState {
+    spec: Spec,
+    /// The cached `initialize` and lists, as `Cache::load` returns them.
+    cached: Option<Value>,
+    live: Option<Live>,
+    starting: bool,
+    /// Lines (and the request ids to track) waiting for the server to start.
+    queue: Vec<(Vec<u8>, Option<String>)>,
+    /// No longer in servers.json (or no longer selected).
+    removed: bool,
+}
+
+struct Backend {
+    name: String,
+    prefix: String,
+    st: Mutex<BState>,
+    generation: AtomicU64,
+    /// The hub's own requests waiting for an answer.
+    internal: Mutex<HashMap<String, mpsc::Sender<Value>>>,
+}
+
+impl Backend {
+    fn new(name: String, prefix: String, spec: Spec) -> Backend {
+        Backend {
+            name,
+            prefix,
+            st: Mutex::new(BState {
+                spec,
+                cached: None,
+                live: None,
+                starting: false,
+                queue: Vec::new(),
+                removed: false,
+            }),
+            generation: AtomicU64::new(0),
+            internal: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lists(&self) -> Value {
+        lock(&self.st).cached.as_ref().map(|c| c["lists"].clone()).unwrap_or(Value::Null)
+    }
+}
+
+struct Hub {
+    d: Arc<Daemon>,
+    sel: Selection,
+    writer: Mutex<Stream>,
+    closed: AtomicBool,
+    init_params: Mutex<Option<Value>>,
+    backends: Mutex<BTreeMap<String, Arc<Backend>>>,
+    /// Client request id -> (server name, method), until answered.
+    calls: Mutex<HashMap<String, (String, String)>>,
+    /// Hub id of a server-to-client request -> (server name, the server's id).
+    forwarded: Mutex<HashMap<String, (String, Value)>>,
+    next_id: AtomicU64,
+    log_level: Mutex<Option<Value>>,
+    sync_lock: Mutex<()>,
+}
+
+pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<Stream>, writer: Stream) {
+    log!("hub: new session ({})", sel.to_json());
+    let hub = Arc::new(Hub {
+        d,
+        sel,
+        writer: Mutex::new(writer),
+        closed: AtomicBool::new(false),
+        init_params: Mutex::new(None),
+        backends: Mutex::new(BTreeMap::new()),
+        calls: Mutex::new(HashMap::new()),
+        forwarded: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(1),
+        log_level: Mutex::new(None),
+        sync_lock: Mutex::new(()),
+    });
+    {
+        let h = Arc::clone(&hub);
+        thread::spawn(move || h.watch());
+    }
+    hub.run(reader);
+    hub.closed.store(true, Ordering::SeqCst);
+    let _ = lock(&hub.writer).shutdown(Shutdown::Both);
+    let all: Vec<Arc<Backend>> = lock(&hub.backends).values().cloned().collect();
+    for b in all {
+        let live = lock(&b.st).live.take();
+        if let Some(l) = live {
+            l.server.finish();
+        }
+    }
+}
+
+impl Hub {
+    fn send(&self, v: &Value) {
+        let mut w = lock(&self.writer);
+        if w.write_all(&encode(v)).and_then(|_| w.flush()).is_err() {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn reply(&self, id: &Value, result: Value) {
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    }
+
+    fn reply_error(&self, id: &Value, code: i64, message: &str) {
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}));
+    }
+
+    fn new_id(&self, kind: &str) -> String {
+        format!("{kind}{}", self.next_id.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// The servers on offer, by name.
+    fn active(&self) -> Vec<Arc<Backend>> {
+        lock(&self.backends).values().filter(|b| !lock(&b.st).removed).cloned().collect()
+    }
+
+    /// The server whose prefix starts `name` (the longest, if several do), and the name without it.
+    fn by_name(&self, name: &str) -> Option<(Arc<Backend>, String)> {
+        self.active()
+            .into_iter()
+            .filter(|b| name.len() > b.prefix.len() + SEP.len() && name.starts_with(&format!("{}{SEP}", b.prefix)))
+            .max_by_key(|b| b.prefix.len())
+            .map(|b| {
+                let rest = name[b.prefix.len() + SEP.len()..].to_string();
+                (b, rest)
+            })
+    }
+
+    fn by_uri(&self, uri: &str) -> Option<(Arc<Backend>, String)> {
+        let (prefix, rest) = unwrap_uri(uri)?;
+        let b = self.active().into_iter().find(|b| b.prefix == prefix)?;
+        Some((b, rest.to_string()))
+    }
+
+    /// Pick the server for a request and take the hub's prefix off its params.
+    fn route(&self, method: &str, params: &mut Value) -> Result<Arc<Backend>, String> {
+        let field = match method {
+            "tools/call" | "prompts/get" => "/name",
+            "resources/read" | "resources/subscribe" | "resources/unsubscribe" => "/uri",
+            "completion/complete" => match params.pointer("/ref/type").and_then(Value::as_str) {
+                Some("ref/prompt") => "/ref/name",
+                Some("ref/resource") => "/ref/uri",
+                _ => return Err("completion/complete: unknown ref type".into()),
+            },
+            _ => return Err(format!("Method not found: {method}")),
+        };
+        let given = params.pointer(field).and_then(Value::as_str).unwrap_or("").to_string();
+        let found = if field.ends_with("uri") { self.by_uri(&given) } else { self.by_name(&given) };
+        let (b, rest) = found.ok_or_else(|| {
+            let what = if field.ends_with("uri") { "resource" } else { method.split('/').next().unwrap_or("item") };
+            format!("mcp-lazy hub: no server offers the {what} {given:?}")
+        })?;
+        if let Some(v) = params.pointer_mut(field) {
+            *v = Value::String(rest);
+        }
+        Ok(b)
+    }
+
+    /// Send one line to a server. `start` starts it when it is down; otherwise the
+    /// line is dropped (it is a notification). Returns false when the write failed.
+    fn deliver(self: &Arc<Self>, b: &Arc<Backend>, raw: Vec<u8>, track: Option<String>, start: bool) -> bool {
+        let mut st = lock(&b.st);
+        if let Some(l) = st.live.as_mut() {
+            if let Some(k) = &track {
+                l.in_flight.insert(k.clone());
+            }
+            l.last = Instant::now();
+            if l.server.write_raw(&raw).is_ok() {
+                return true;
+            }
+            if let Some(k) = &track {
+                l.in_flight.remove(k);
+            }
+            return false;
+        }
+        if st.starting || start {
+            st.queue.push((raw, track));
+            if !st.starting {
+                st.starting = true;
+                let (hub, b) = (Arc::clone(self), Arc::clone(b));
+                thread::spawn(move || hub.start(b));
+            }
+        }
+        true
+    }
+
+    /// Start a server, run the handshake, send what was queued, and pump its output.
+    fn start(self: Arc<Self>, b: Arc<Backend>) {
+        let params = lock(&self.init_params).clone().unwrap_or_else(|| json!({}));
+        let spec = lock(&b.st).spec.clone();
+        let started = server::spawn(&spec).map_err(|e| format!("cannot start `{}`: {e}", spec.command)).and_then(
+            |(mut srv, mut out)| match server::handshake(&mut srv, &mut out, &params) {
+                Ok(init) => Ok((srv, out, init)),
+                Err(e) => {
+                    srv.finish();
+                    Err(e)
+                }
+            },
+        );
+        match started {
+            Ok((srv, out, init)) => {
+                let generation = b.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut live = Live { server: srv, in_flight: HashSet::new(), last: Instant::now(), generation };
+                let level = lock(&self.log_level).clone();
+                if let (Some(level), Some(_)) = (level, init.pointer("/capabilities/logging")) {
+                    let id = self.new_id(INTERNAL);
+                    let msg =
+                        json!({"jsonrpc": "2.0", "id": id, "method": "logging/setLevel", "params": {"level": level}});
+                    let _ = live.server.send(&msg);
+                }
+                let mut st = lock(&b.st);
+                for (raw, track) in std::mem::take(&mut st.queue) {
+                    if let Some(k) = track {
+                        live.in_flight.insert(k);
+                    }
+                    // A failed write shows up as the server's exit in the pump.
+                    let _ = live.server.write_raw(&raw);
+                }
+                st.live = Some(live);
+                st.starting = false;
+                drop(st);
+                log!("hub: {}: started the real server", b.name);
+                thread::spawn(move || self.pump(b, out, generation));
+            }
+            Err(e) => {
+                log!("hub: {}: {e}", b.name);
+                let queue = {
+                    let mut st = lock(&b.st);
+                    st.starting = false;
+                    std::mem::take(&mut st.queue)
+                };
+                for key in queue.into_iter().filter_map(|(_, k)| k) {
+                    lock(&self.calls).remove(&key);
+                    if let Ok(id) = serde_json::from_str::<Value>(&key) {
+                        self.reply_error(&id, -32603, &format!("mcp-lazy: {}: {e}", b.name));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Server -> client, putting the hub's prefixes into what passes.
+    fn pump(self: Arc<Self>, b: Arc<Backend>, mut out: BufReader<ChildStdout>, generation: u64) {
+        loop {
+            let mut line = Vec::new();
+            match out.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let Ok(mut m) = serde_json::from_slice::<Value>(&line) else { continue };
+            let method = m.get("method").and_then(Value::as_str).map(String::from);
+            match (method, m.get("id").cloned()) {
+                (None, Some(id)) => {
+                    let key = id_key(&id);
+                    if let Some(tx) = lock(&b.internal).remove(&key) {
+                        let _ = tx.send(m);
+                        continue;
+                    }
+                    if id.as_str().is_some_and(|s| s.starts_with(INTERNAL)) {
+                        continue; // an answer nobody waits for (logging/setLevel)
+                    }
+                    if let Some(l) = lock(&b.st).live.as_mut().filter(|l| l.generation == generation) {
+                        l.in_flight.remove(&key);
+                        l.last = Instant::now();
+                    }
+                    let call = lock(&self.calls).remove(&key);
+                    if let (Some((_, method)), Some(result)) = (call, m.get_mut("result")) {
+                        prefix_result(&b.prefix, &method, result);
+                    }
+                    self.send(&m);
+                }
+                (Some(_), Some(id)) => {
+                    // A request to the client: give it an id that cannot clash with another server's.
+                    let hub_id = Value::String(self.new_id(FORWARDED));
+                    lock(&self.forwarded).insert(id_key(&hub_id), (b.name.clone(), id));
+                    m["id"] = hub_id;
+                    self.send(&m);
+                }
+                (Some(method), None) => {
+                    match method.as_str() {
+                        "notifications/resources/updated" => wrap_in_place(&b.prefix, m.pointer_mut("/params/uri")),
+                        "notifications/cancelled" => {
+                            if let Some(r) = m.pointer_mut("/params/requestId") {
+                                let mut fw = lock(&self.forwarded);
+                                let hub_key =
+                                    fw.iter().find(|(_, (n, orig))| *n == b.name && orig == r).map(|(k, _)| k.clone());
+                                if let Some(k) = hub_key {
+                                    fw.remove(&k);
+                                    if let Ok(v) = serde_json::from_str(&k) {
+                                        *r = v;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.send(&m);
+                }
+                (None, None) => {}
+            }
+        }
+        let orphans = {
+            let mut st = lock(&b.st);
+            if st.live.as_ref().is_some_and(|l| l.generation == generation) {
+                let l = st.live.take().expect("checked above");
+                drop(st);
+                lock(&b.internal).clear();
+                l.server.finish();
+                log!("hub: {}: the real server exited", b.name);
+                l.in_flight
+            } else {
+                HashSet::new()
+            }
+        };
+        for key in orphans {
+            lock(&self.calls).remove(&key);
+            if let Ok(id) = serde_json::from_str::<Value>(&key) {
+                self.reply_error(&id, -32603, "the MCP server exited before answering");
+            }
+        }
+    }
+
+    /// Ask a running server something on the hub's own account.
+    fn internal(&self, b: &Backend, method: &str, params: Value) -> Option<Value> {
+        let id = self.new_id(INTERNAL);
+        let key = id_key(&Value::String(id.clone()));
+        let (tx, rx) = mpsc::channel();
+        lock(&b.internal).insert(key.clone(), tx);
+        let sent = match lock(&b.st).live.as_mut() {
+            Some(l) => {
+                l.last = Instant::now();
+                l.server.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).is_ok()
+            }
+            None => false,
+        };
+        let answer = if sent { rx.recv_timeout(INTERNAL_TIMEOUT).ok() } else { None };
+        lock(&b.internal).remove(&key);
+        answer?.get("result").cloned()
+    }
+
+    /// One server's items for a list method: from the running server if there
+    /// is one (its list may have changed), else from the cache.
+    fn items(&self, b: &Backend, method: &str, field: &str) -> Vec<Value> {
+        let lists = b.lists();
+        let Some(cached) = lists.get(method) else { return Vec::new() };
+        if lock(&b.st).live.is_some() {
+            let mut items = Vec::new();
+            let mut cursor: Option<Value> = None;
+            let mut ok = false;
+            for _ in 0..100 {
+                let params = cursor.as_ref().map_or_else(|| json!({}), |c| json!({ "cursor": c }));
+                let Some(r) = self.internal(b, method, params) else { break };
+                items.extend(r.get(field).and_then(Value::as_array).cloned().unwrap_or_default());
+                cursor = r.get("nextCursor").filter(|c| !c.is_null()).cloned();
+                if cursor.is_none() {
+                    ok = true;
+                    break;
+                }
+            }
+            if ok {
+                return items;
+            }
+        }
+        cached.get(field).and_then(Value::as_array).cloned().unwrap_or_default()
+    }
+
+    fn merged(&self, method: &str) -> Value {
+        let field = LIST_METHODS.iter().find(|(m, _, _)| *m == method).map(|(_, _, f)| *f).unwrap_or("tools");
+        let mut all = Vec::new();
+        for b in self.active() {
+            all.extend(self.items(&b, method, field).into_iter().map(|i| prefix_item(&b.prefix, method, i)));
+        }
+        json!({ field: all })
+    }
+
+    /// Bring the servers in line with servers.json. Returns the list_changed
+    /// notifications the client should get.
+    fn sync(&self) -> Result<Vec<&'static str>, String> {
+        let _one_at_a_time = lock(&self.sync_lock);
+        let params = lock(&self.init_params).clone().ok_or("not initialized")?;
+        let all = load_all(&self.d.paths)?;
+        // None: the entry is there but invalid; keep the previous settings.
+        let mut wanted: BTreeMap<String, Option<Spec>> = BTreeMap::new();
+        for (name, v) in &all {
+            if !self.sel.wants(name) {
+                continue;
+            }
+            if !valid_name(name) {
+                log!("hub: skipping {name:?}: invalid server name");
+                continue;
+            }
+            match Spec::from_json(v) {
+                Ok(s) => {
+                    wanted.insert(name.clone(), Some(s));
+                }
+                Err(e) => {
+                    log!("hub: {name}: {e}");
+                    wanted.insert(name.clone(), None);
+                }
+            }
+        }
+
+        let before: BTreeMap<String, Value> = self.active().iter().map(|b| (b.name.clone(), b.lists())).collect();
+        let mut to_load = Vec::new();
+        {
+            let mut map = lock(&self.backends);
+            for (name, b) in map.iter() {
+                let mut st = lock(&b.st);
+                if !wanted.contains_key(name) && !st.removed {
+                    st.removed = true;
+                    log!("hub: {name}: no longer offered");
+                }
+            }
+            for (name, spec) in wanted {
+                let prefix = prefix_of(&name);
+                let clash = map.values().any(|o| o.name != name && o.prefix == prefix && !lock(&o.st).removed);
+                if clash {
+                    log!("hub: skipping {name}: another server already uses the prefix {prefix:?}");
+                    continue;
+                }
+                match map.get(&name) {
+                    Some(b) => {
+                        let mut st = lock(&b.st);
+                        if st.removed {
+                            if spec.is_none() {
+                                continue;
+                            }
+                            st.removed = false;
+                            log!("hub: {name}: offered again");
+                        }
+                        // A running server keeps its settings until it stops.
+                        if st.live.is_none() && !st.starting {
+                            if let Some(s) = spec {
+                                st.spec = s;
+                            }
+                            to_load.push((Arc::clone(b), st.spec.clone()));
+                        }
+                    }
+                    None => {
+                        let Some(spec) = spec else { continue };
+                        let b = Arc::new(Backend::new(name.clone(), prefix, spec.clone()));
+                        map.insert(name, Arc::clone(&b));
+                        to_load.push((b, spec));
+                    }
+                }
+            }
+        }
+
+        // Cache hits are a file read; misses probe the server. In parallel, so one
+        // slow server does not hold up the rest.
+        let loads: Vec<_> = to_load
+            .into_iter()
+            .map(|(b, spec)| {
+                let d = Arc::clone(&self.d);
+                let params = params.clone();
+                thread::spawn(move || {
+                    let r = d.cache.load(&d.paths.cache_dir, &b.name, &spec, &params);
+                    (b, r)
+                })
+            })
+            .collect();
+        for h in loads {
+            let Ok((b, r)) = h.join() else { continue };
+            match r {
+                Ok(v) => lock(&b.st).cached = Some(v),
+                Err(e) => log!("hub: {}: {e}", b.name),
+            }
+        }
+
+        let after: BTreeMap<String, Value> = self.active().iter().map(|b| (b.name.clone(), b.lists())).collect();
+        let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+        let mut changed = Vec::new();
+        for (method, _, _) in LIST_METHODS {
+            let differs = names
+                .iter()
+                .any(|n| before.get(*n).and_then(|l| l.get(method)) != after.get(*n).and_then(|l| l.get(method)));
+            let note = match method {
+                "tools/list" => "notifications/tools/list_changed",
+                "prompts/list" => "notifications/prompts/list_changed",
+                _ => "notifications/resources/list_changed",
+            };
+            if differs && !changed.contains(&note) {
+                changed.push(note);
+            }
+        }
+        Ok(changed)
+    }
+
+    fn initialize(&self, id: Option<Value>, params: Value) {
+        *lock(&self.init_params) = Some(params.clone());
+        if let Err(e) = self.sync() {
+            log!("hub: {e}");
+            if let Some(id) = &id {
+                self.reply_error(id, -32603, &format!("mcp-lazy hub: {e}"));
+            }
+            return;
+        }
+        let mut caps = json!({
+            "tools": {"listChanged": true},
+            "prompts": {"listChanged": true},
+            "resources": {"listChanged": true},
+        });
+        let mut instructions = INTRO.to_string();
+        for b in self.active() {
+            let st = lock(&b.st);
+            let Some(init) = st.cached.as_ref().map(|c| &c["initialize"]) else { continue };
+            if init.pointer("/capabilities/resources/subscribe") == Some(&Value::Bool(true)) {
+                caps["resources"]["subscribe"] = Value::Bool(true);
+            }
+            for cap in ["completions", "logging"] {
+                if init.pointer(&format!("/capabilities/{cap}")).is_some() {
+                    caps[cap] = json!({});
+                }
+            }
+            if let Some(text) =
+                init.get("instructions").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty())
+            {
+                instructions.push_str(&format!("\n\n## {}\n\n{text}", b.prefix));
+            }
+        }
+        let result = json!({
+            "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
+            "capabilities": caps,
+            "serverInfo": {"name": "mcp-lazy-hub", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": instructions,
+        });
+        if let Some(id) = &id {
+            self.reply(id, result);
+        }
+    }
+
+    /// Stops idle servers, lets removed ones go, and re-reads servers.json.
+    fn watch(self: Arc<Self>) {
+        let mut last_check = Instant::now();
+        let step = self.d.update_check.min(Duration::from_secs(1)).max(Duration::from_millis(200));
+        while !self.closed.load(Ordering::SeqCst) {
+            thread::sleep(step);
+            let all: Vec<Arc<Backend>> = lock(&self.backends).values().cloned().collect();
+            let mut gone = Vec::new();
+            for b in all {
+                let stopped = {
+                    let mut st = lock(&b.st);
+                    let (idle, removed) = (st.spec.idle_timeout, st.removed);
+                    let stop = st.live.as_ref().is_some_and(|l| {
+                        l.in_flight.is_empty() && (removed || idle.is_some_and(|t| l.last.elapsed() >= t))
+                    });
+                    if stop {
+                        st.live.take().map(|l| (l, removed, idle))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((l, removed, idle)) = stopped {
+                    if removed {
+                        log!("hub: {}: stopping the real server (no longer offered)", b.name);
+                    } else {
+                        log!(
+                            "hub: {}: stopping the real server after {}s idle",
+                            b.name,
+                            idle.unwrap_or_default().as_secs()
+                        );
+                    }
+                    l.server.finish();
+                }
+                let st = lock(&b.st);
+                if st.removed && st.live.is_none() && !st.starting {
+                    gone.push(b.name.clone());
+                }
+            }
+            if !gone.is_empty() {
+                let mut map = lock(&self.backends);
+                for n in gone {
+                    let still = map.get(&n).is_some_and(|b| {
+                        let st = lock(&b.st);
+                        st.removed && st.live.is_none() && !st.starting
+                    });
+                    if still {
+                        map.remove(&n);
+                    }
+                }
+            }
+            if last_check.elapsed() >= self.d.update_check && lock(&self.init_params).is_some() {
+                last_check = Instant::now();
+                match self.sync() {
+                    Ok(notes) => {
+                        for n in notes {
+                            log!("hub: lists changed, sending {n}");
+                            self.send(&json!({"jsonrpc": "2.0", "method": n}));
+                        }
+                    }
+                    Err(e) => log!("hub: update check failed: {e}"),
+                }
+            }
+        }
+    }
+
+    /// Client -> servers.
+    fn run(self: &Arc<Self>, mut reader: BufReader<Stream>) {
+        loop {
+            let mut raw = Vec::new();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            let Ok(mut msg) = serde_json::from_slice::<Value>(&raw) else { continue };
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+            let id = msg.get("id").cloned();
+
+            if method.is_empty() {
+                // The client's answer to a request one of the servers made.
+                let Some(id) = id else { continue };
+                let Some((name, orig)) = lock(&self.forwarded).remove(&id_key(&id)) else { continue };
+                let Some(b) = lock(&self.backends).get(&name).cloned() else { continue };
+                msg["id"] = orig;
+                self.deliver(&b, encode(&msg), None, false);
+                continue;
+            }
+            if method == "initialize" {
+                self.initialize(id, msg.get("params").cloned().unwrap_or_else(|| json!({})));
+                continue;
+            }
+            if method == "notifications/cancelled" {
+                let Some(req) = msg.pointer("/params/requestId") else { continue };
+                let key = id_key(req);
+                let target = lock(&self.calls).get(&key).map(|(n, _)| n.clone());
+                if let Some(b) = target.and_then(|n| lock(&self.backends).get(&n).cloned()) {
+                    if let Some(l) = lock(&b.st).live.as_mut() {
+                        l.in_flight.remove(&key);
+                    }
+                    self.deliver(&b, raw, None, false);
+                }
+                continue;
+            }
+            if method.starts_with("notifications/") {
+                if method != "notifications/initialized" {
+                    // e.g. roots/list_changed: every running server should hear it.
+                    for b in self.active() {
+                        self.deliver(&b, raw.clone(), None, false);
+                    }
+                }
+                continue;
+            }
+            let Some(id) = id else { continue };
+            if method == "ping" {
+                self.reply(&id, json!({}));
+                continue;
+            }
+            if lock(&self.init_params).is_none() {
+                self.reply_error(&id, -32002, "Server not initialized");
+                continue;
+            }
+            if LIST_METHODS.iter().any(|(m, _, _)| *m == method) {
+                if msg.pointer("/params/cursor").is_some_and(|c| !c.is_null()) {
+                    self.reply_error(&id, -32602, "Invalid cursor: the hub returns whole lists");
+                } else {
+                    self.reply(&id, self.merged(&method));
+                }
+                continue;
+            }
+            if method == "logging/setLevel" {
+                let level = msg.pointer("/params/level").cloned().unwrap_or(json!("info"));
+                *lock(&self.log_level) = Some(level.clone());
+                for b in self.active() {
+                    let has_logging = lock(&b.st)
+                        .cached
+                        .as_ref()
+                        .is_some_and(|c| c.pointer("/initialize/capabilities/logging").is_some());
+                    if has_logging && lock(&b.st).live.is_some() {
+                        let m = json!({"jsonrpc": "2.0", "id": self.new_id(INTERNAL), "method": method, "params": {"level": level}});
+                        self.deliver(&b, encode(&m), None, false);
+                    }
+                }
+                self.reply(&id, json!({}));
+                continue;
+            }
+            let mut params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+            let b = match self.route(&method, &mut params) {
+                Ok(b) => b,
+                Err(e) => {
+                    let code = if e.starts_with("Method not found") { -32601 } else { -32602 };
+                    self.reply_error(&id, code, &e);
+                    continue;
+                }
+            };
+            msg["params"] = params;
+            let key = id_key(&id);
+            lock(&self.calls).insert(key.clone(), (b.name.clone(), method));
+            if !self.deliver(&b, encode(&msg), Some(key.clone()), true) {
+                lock(&self.calls).remove(&key);
+                self.reply_error(&id, -32603, "the MCP server exited before answering");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixes() {
+        assert_eq!(prefix_of("figcraft"), "figcraft");
+        assert_eq!(prefix_of("my.server-2"), "my_server-2");
+        assert_eq!(wrap_uri("a", "file:///x?y#z"), "mcp-lazy://a/file:///x?y#z");
+        assert_eq!(unwrap_uri("mcp-lazy://a/file:///x?y#z"), Some(("a", "file:///x?y#z")));
+        assert_eq!(unwrap_uri("file:///x"), None);
+    }
+
+    #[test]
+    fn results_get_prefixed_uris() {
+        let mut r = json!({"content": [
+            {"type": "text", "text": "hi"},
+            {"type": "resource_link", "uri": "x://1", "name": "1"},
+            {"type": "resource", "resource": {"uri": "x://2", "text": ""}}
+        ]});
+        prefix_result("s", "tools/call", &mut r);
+        assert_eq!(r["content"][1]["uri"], "mcp-lazy://s/x://1");
+        assert_eq!(r["content"][2]["resource"]["uri"], "mcp-lazy://s/x://2");
+        let mut r = json!({"contents": [{"uri": "x://3", "text": ""}]});
+        prefix_result("s", "resources/read", &mut r);
+        assert_eq!(r["contents"][0]["uri"], "mcp-lazy://s/x://3");
+    }
+
+    #[test]
+    fn selection() {
+        let s = Selection::from_header(r#" {"only":["a","b"],"except":["b"]}"#).unwrap();
+        assert!(s.wants("a") && !s.wants("b") && !s.wants("c"));
+        let all = Selection::from_header(" {\"only\":null,\"except\":[]}\n").unwrap();
+        assert!(all.wants("anything"));
+        assert_eq!(Selection::from_header("").unwrap(), Selection::default());
+    }
+}
