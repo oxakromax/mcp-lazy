@@ -27,6 +27,7 @@ jobs:
           - { os: macos-14, target: aarch64-apple-darwin, asset: mcp-lazy-macos-aarch64 }
           - { os: windows-2022, target: x86_64-pc-windows-msvc, asset: mcp-lazy-windows-x86_64.exe }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
