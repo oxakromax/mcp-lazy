@@ -916,6 +916,70 @@ fn the_hub_offers_one_lifetime_tool_for_the_servers_that_enable_it() {
 }
 
 #[test]
+fn turning_the_lifetime_tool_on_and_off_is_announced() {
+    let w = World::new("lifehot");
+    w.servers(json!({"fake": w.fake(json!({"lifetime_tool": false}))}));
+    let mut c = w.client("fake");
+    c.init();
+    assert_eq!(c.tool_names(2), ["echo", "sleep"]);
+
+    c.notes.clear();
+    w.servers(json!({"fake": w.fake(json!({"lifetime_tool": true}))}));
+    assert!(c.wait_note("notifications/tools/list_changed", Duration::from_secs(10)), "{}", w.log());
+    assert_eq!(c.tool_names(3), ["echo", "sleep", "mcp_lazy_lifetime"]);
+    let (text, err) = call_lifetime(&mut c, 4, json!({"action": "status"}));
+    assert!(!err && text.contains("not running"), "{text}");
+
+    c.notes.clear();
+    w.servers(json!({"fake": w.fake(json!({"lifetime_tool": false}))}));
+    assert!(c.wait_note("notifications/tools/list_changed", Duration::from_secs(10)), "{}", w.log());
+    assert_eq!(c.tool_names(5), ["echo", "sleep"]);
+    c.close();
+}
+
+#[test]
+fn the_hub_announces_changes_to_its_lifetime_tool() {
+    let w = World::new("hublifehot");
+    let with = |name: &str, tools: &str, on: bool| {
+        let mut s = w.named(name, tools, false);
+        s["lifetime_tool"] = json!(on);
+        s
+    };
+    let lifetime_enum = |c: &mut Client, id: u64| {
+        let r = c.request(id, "tools/list", json!({}));
+        let tools = r["result"]["tools"].as_array().unwrap().clone();
+        tools
+            .iter()
+            .find(|t| t["name"] == "mcp_lazy_lifetime")
+            .map(|t| t["inputSchema"]["properties"]["server"]["enum"].clone())
+    };
+    w.servers(json!({"one": with("one", "a", false), "two": with("two", "b", false)}));
+    let mut h = w.hub(&[]);
+    h.init();
+    assert_eq!(lifetime_enum(&mut h, 2), None);
+
+    // Turned on for one server.
+    h.notes.clear();
+    w.servers(json!({"one": with("one", "a", true), "two": with("two", "b", false)}));
+    assert!(h.wait_note("notifications/tools/list_changed", Duration::from_secs(10)), "{}", w.log());
+    assert_eq!(lifetime_enum(&mut h, 3), Some(json!(["one"])));
+
+    // Another server joins its `server` enum.
+    h.notes.clear();
+    w.servers(json!({"one": with("one", "a", true), "two": with("two", "b", true)}));
+    assert!(h.wait_note("notifications/tools/list_changed", Duration::from_secs(10)), "{}", w.log());
+    assert_eq!(lifetime_enum(&mut h, 4), Some(json!(["one", "two"])));
+
+    // Turned off everywhere: the tool goes away.
+    h.notes.clear();
+    w.servers(json!({"one": with("one", "a", false), "two": with("two", "b", false)}));
+    assert!(h.wait_note("notifications/tools/list_changed", Duration::from_secs(10)), "{}", w.log());
+    assert_eq!(lifetime_enum(&mut h, 5), None);
+    assert_eq!(h.tool_names(6), ["one__a", "two__b"]);
+    h.close();
+}
+
+#[test]
 fn keep_and_stop_from_the_terminal() {
     let w = World::new("keepstop");
     w.servers(json!({"fake": w.fake(json!({"idle_timeout": 1}))}));

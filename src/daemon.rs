@@ -344,6 +344,9 @@ impl Session {
         if lock(&self.init_params).is_none() {
             return;
         }
+        // The lifetime tool is added to tools/list here, not by the server, so a
+        // change of `lifetime_tool` does not show in the cached lists.
+        let offered = self.lifetime_tool();
         if !self.adhoc {
             match load_spec(&self.d.paths, &self.name) {
                 Ok(spec) => *lock(&self.spec) = spec,
@@ -366,6 +369,12 @@ impl Session {
                 if !changed.contains(&n) {
                     changed.push(n);
                 }
+            }
+        }
+        if offered != self.lifetime_tool() {
+            let n = list_changed_notification("tools/list");
+            if !changed.contains(&n) {
+                changed.push(n);
             }
         }
         *served = Some(now);

@@ -675,6 +675,9 @@ impl Hub {
         }
 
         let before: BTreeMap<String, Value> = self.active().iter().map(|b| (b.name.clone(), b.lists())).collect();
+        // The lifetime tool is the hub's own, not in any server's lists: compare
+        // which servers it covers too (its `server` enum).
+        let lifetime_before = self.lifetime_servers();
         let mut to_load = Vec::new();
         {
             let mut map = lock(&self.backends);
@@ -743,6 +746,7 @@ impl Hub {
 
         let after: BTreeMap<String, Value> = self.active().iter().map(|b| (b.name.clone(), b.lists())).collect();
         let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+        let lifetime_changed = lifetime_before != self.lifetime_servers();
         let mut changed = Vec::new();
         for (method, _, _) in LIST_METHODS {
             let differs = names
@@ -753,6 +757,7 @@ impl Hub {
                 "prompts/list" => "notifications/prompts/list_changed",
                 _ => "notifications/resources/list_changed",
             };
+            let differs = differs || (method == "tools/list" && lifetime_changed);
             if differs && !changed.contains(&note) {
                 changed.push(note);
             }

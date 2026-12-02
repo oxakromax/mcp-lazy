@@ -478,6 +478,13 @@ knows it is there and why. In a test with a spreadsheet server, Claude was told
 on its own. With the hub there is one such tool with a `server` parameter,
 listing only the servers that enable it.
 
+Turning `lifetime_tool` on or off in servers.json reaches open sessions within
+`MCP_LAZY_UPDATE_CHECK` seconds: the tool appears or goes away, announced with
+`notifications/tools/list_changed`, and with the hub its `server` list follows.
+The paragraph in `instructions` does not follow: a client reads them once, at
+`initialize`, so it changes in the next session. (With the hub, a server that
+is running keeps its old settings until it stops, as for any other change.)
+
 It is off by default, so servers without in-memory state don't carry an extra
 tool. For a server whose state must never be dropped, `idle_timeout: 0` is
 simpler than counting on the agent.
