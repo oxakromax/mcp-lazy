@@ -1,12 +1,11 @@
 //! One real MCP server process, spoken to over its stdin/stdout.
 
 use crate::log::log;
+use crate::proc;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -86,14 +85,18 @@ pub fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String, S
 }
 
 fn read_secret_file(path: &str) -> Result<String, String> {
-    let full = match path.strip_prefix("~/") {
-        Some(p) => std::env::var("HOME").map(|h| format!("{h}/{p}")).map_err(|_| "HOME is not set".to_string())?,
+    let full = match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        Some(p) => crate::paths::home()?.join(p).to_string_lossy().into_owned(),
         None => path.to_string(),
     };
     let meta = fs::metadata(&full).map_err(|e| format!("{{file:{path}}}: {e}"))?;
-    if meta.permissions().mode() & 0o077 != 0 {
+    // On Windows, files under the user profile are private by default (ACLs).
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
         log!("warning: {full} can be read by other users; `chmod 600` it");
     }
+    #[cfg(not(unix))]
+    let _ = meta;
     let text = fs::read_to_string(&full).map_err(|e| format!("{{file:{path}}}: {e}"))?;
     Ok(text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(&text).to_string())
 }
@@ -166,17 +169,18 @@ pub struct Server {
 }
 
 pub fn spawn(name: &str, spec: &Spec) -> io::Result<(Server, BufReader<ChildStdout>)> {
-    let mut cmd = Command::new(&spec.command);
+    // Environment variable names are case-insensitive on Windows (`Path`).
+    let path = [Some(&spec.env), spec.base_env.as_ref()]
+        .into_iter()
+        .flatten()
+        .find_map(|e| e.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.as_str()));
+    let mut cmd = Command::new(proc::program(&spec.command, path));
     if let Some(base) = &spec.base_env {
         cmd.env_clear().envs(base);
     }
-    cmd.args(&spec.args)
-        .envs(&spec.env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Its own process group: a signal meant for the daemon does not reach it.
-        .process_group(0);
+    cmd.args(&spec.args).envs(&spec.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Its own process group: a signal meant for the daemon does not reach it.
+    proc::own_process_group(&mut cmd);
     if let Some(dir) = &spec.cwd {
         cmd.current_dir(dir);
     }
@@ -284,9 +288,19 @@ pub fn hint(what: &str, stderr: &[String]) -> Option<&'static str> {
         Some("a setting is missing: check `env` for this server in servers.json, or the variable it names")
     } else if has(&["no module named", "cannot find module", "module not found", "modulenotfounderror"]) {
         Some("the server's dependencies are not installed (npm install / pip install / uv sync)")
-    } else if has(&["command not found", "no such file or directory", "enoent", "os error 2"]) {
+    } else if has(&[
+        "command not found",
+        "no such file or directory",
+        "enoent",
+        "os error 2",
+        // Windows
+        "os error 3",
+        "cannot find the path",
+        "cannot find the file",
+        "is not recognized as an internal or external command",
+    ]) {
         Some("the command or a file it needs was not found: use an absolute path in servers.json (the daemon's PATH may differ from your shell's)")
-    } else if has(&["permission denied", "eacces", "os error 13"]) {
+    } else if has(&["permission denied", "eacces", "os error 13", "access is denied", "os error 5"]) {
         Some("permission denied: check that the command is executable (chmod +x) and the files it uses are readable")
     } else if has(&["unauthorized", "authentication", "invalid token", "invalid api key", "forbidden"]) {
         Some("authentication failed: check the credentials this server uses")
@@ -404,7 +418,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let f = dir.join("token");
         fs::write(&f, "abc123\n").unwrap();
-        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         let s = format!("key={{file:{}}}", f.display());
         assert_eq!(expand(&s, &vars).unwrap(), "key=abc123");
         assert!(expand("{file:/does/not/exist}", &vars).is_err());
@@ -421,5 +436,8 @@ mod tests {
             .contains("dependencies"));
         assert!(hint("x", &["Error: API_KEY environment variable is required".into()]).unwrap().contains("setting"));
         assert_eq!(hint("something odd", &[]), None);
+        let windows = "cannot start `/nonexistent/x`: The system cannot find the path specified. (os error 3)";
+        assert!(hint(windows, &[]).unwrap().contains("not found"));
+        assert!(hint("cannot start `x`: Access is denied. (os error 5)", &[]).unwrap().contains("permission"));
     }
 }

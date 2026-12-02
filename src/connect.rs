@@ -5,14 +5,14 @@
 
 use crate::daemon::RUN_HEADER;
 use crate::paths::Paths;
+use crate::transport::{self, Stream};
+use crate::{proc, update};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,30 +27,32 @@ fn start_daemon(paths: &Paths) -> Result<(), String> {
     }
     let log = OpenOptions::new().create(true).append(true).open(&paths.log).map_err(|e| e.to_string())?;
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
-    Command::new(exe)
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(log)
-        .stderr(log2)
-        // Its own process group, so it outlives the client that started it.
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("cannot start the daemon: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon").stdin(Stdio::null()).stdout(log).stderr(log2);
+    // Detached, so it outlives the client that started it.
+    proc::spawn_detached(&mut cmd).map_err(|e| format!("cannot start the daemon: {e}"))?;
     Ok(())
 }
 
-fn connect(paths: &Paths) -> Result<UnixStream, String> {
-    if let Ok(s) = UnixStream::connect(&paths.socket) {
+fn connect(paths: &Paths) -> Result<Stream, String> {
+    if let Ok(s) = transport::connect(paths) {
         return Ok(s);
     }
     start_daemon(paths)?;
     let deadline = Instant::now() + Duration::from_secs(15);
+    let mut started = Instant::now();
     loop {
         thread::sleep(Duration::from_millis(25));
-        match UnixStream::connect(&paths.socket) {
+        match transport::connect(paths) {
             Ok(s) => return Ok(s),
             Err(e) if Instant::now() >= deadline => {
-                return Err(format!("cannot reach the daemon at {}: {e}", paths.socket.display()))
+                return Err(format!("cannot reach the daemon at {}: {e}", transport::endpoint(paths).display()))
+            }
+            // A daemon that was retiring may have held the lock when ours
+            // started; extra daemons exit at once, so just try again.
+            Err(_) if started.elapsed() >= Duration::from_secs(2) => {
+                start_daemon(paths)?;
+                started = Instant::now();
             }
             Err(_) => {}
         }
@@ -66,6 +68,7 @@ pub fn run(name: &str) -> Result<(), String> {
 pub fn run_with(header: &str, label: &str) -> Result<(), String> {
     let paths = Paths::new()?;
     let sock = connect(&paths)?;
+    update::check_in_background(&paths);
     let mut to_daemon = sock.try_clone().map_err(|e| e.to_string())?;
     to_daemon.write_all(header.as_bytes()).map_err(|e| format!("the daemon closed the connection: {e}"))?;
 

@@ -1,0 +1,131 @@
+name: Release
+
+# Push a tag `vX.Y.Z` (or `vX.Y.Z-rc.N` for a pre-release) whose version matches
+# Cargo.toml. Builds the binaries, signs SHA256SUMS with the minisign key in the
+# MINISIGN_SECRET_KEY secret, publishes a GitHub release, then installs and
+# updates from it on each OS.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.asset }}
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, asset: mcp-lazy-linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, asset: mcp-lazy-linux-aarch64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, asset: mcp-lazy-macos-x86_64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, asset: mcp-lazy-macos-aarch64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, asset: mcp-lazy-windows-x86_64.exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: The tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        env:
+          # No dependency on the Visual C++ runtime.
+          RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Collect
+        run: |
+          mkdir dist
+          ext=""; case "${{ matrix.target }}" in *windows*) ext=.exe;; esac
+          cp "target/${{ matrix.target }}/release/mcp-lazy$ext" "dist/${{ matrix.asset }}"
+      - name: Runs and reports the tag's version
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: test "$(dist/${{ matrix.asset }} --version)" = "mcp-lazy ${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: cd dist && sha256sum mcp-lazy-* > SHA256SUMS && cat SHA256SUMS
+      - name: Install rsign2
+        run: cargo install rsign2 --locked --version 0.6.7
+      - name: Sign SHA256SUMS
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/minisign.key"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          rsign sign -W -s "$key" -t "mcp-lazy $GITHUB_REF_NAME" -x dist/SHA256SUMS.minisig dist/SHA256SUMS < /dev/null
+          rm -f "$key"
+          # The key in the secret must be the one `mcp-lazy update` trusts.
+          pubkey=$(sed -n 's/^const PUBLIC_KEY: &str = "\(.*\)";/\1/p' src/update.rs)
+          rsign verify -P "$pubkey" -x dist/SHA256SUMS.minisig dist/SHA256SUMS
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --title "$GITHUB_REF_NAME" $pre
+
+  smoke:
+    name: install and update (${{ matrix.os }})
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      MCP_LAZY_VERSION: ${{ github.ref_name }}
+      GITHUB_TOKEN: ${{ github.token }}
+      MCP_LAZY_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install (install.sh) and update in place
+        if: runner.os != 'Windows'
+        run: |
+          export MCP_LAZY_INSTALL_DIR="$RUNNER_TEMP/bin"
+          sh install.sh
+          "$MCP_LAZY_INSTALL_DIR/mcp-lazy" --version
+          "$MCP_LAZY_INSTALL_DIR/mcp-lazy" update --version "$MCP_LAZY_VERSION" --force
+          test "$("$MCP_LAZY_INSTALL_DIR/mcp-lazy" --version)" = "mcp-lazy ${MCP_LAZY_VERSION#v}"
+      - name: Install (install.ps1) and update in place
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:MCP_LAZY_INSTALL_DIR = "$env:RUNNER_TEMP\bin"
+          $env:MCP_LAZY_NO_MODIFY_PATH = "1"
+          ./install.ps1
+          $exe = "$env:MCP_LAZY_INSTALL_DIR\mcp-lazy.exe"
+          & $exe update --version $env:MCP_LAZY_VERSION --force
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $v = & $exe --version
+          if ($v -ne "mcp-lazy $($env:MCP_LAZY_VERSION.TrimStart('v'))") { throw "got $v" }

@@ -37,7 +37,7 @@ The price: the first call to a server waits for it to start (20–200 ms here).
 ## Quick start
 
 ```bash
-cargo install --git https://github.com/oxakromax/mcp-lazy
+curl -fsSL https://raw.githubusercontent.com/oxakromax/mcp-lazy/main/install.sh | sh   # Windows: see Install
 mcp-lazy import claude            # shows which Claude Code servers it would move
 mcp-lazy import claude --write    # moves them (backs up ~/.claude.json first)
 ```
@@ -63,12 +63,12 @@ mcp-lazy status
 
 - [What it does](#what-it-does)
 - [How it works](#how-it-works)
-- [Install](#install)
+- [Install](#install) · [Update](#update)
 - [Configure](#configure)
 - [Commands](#commands)
 - [`connect` or `hub`?](#connect-or-hub)
 - [The hub in detail](#the-hub-in-detail)
-- [Things to know](#things-to-know)
+- [Things to know](#things-to-know) · [Security](#security)
 - [Troubleshooting](#troubleshooting)
 - [Going back](#going-back)
 - [Environment](#environment) · [Development](#development) · [License](#license)
@@ -96,13 +96,15 @@ mcp-lazy status
 ## How it works
 
 ```
-MCP client ──stdio──▶ mcp-lazy connect NAME ──unix socket──▶ mcp-lazy daemon ──stdio──▶ real server
+MCP client ──stdio──▶ mcp-lazy connect NAME ──local socket──▶ mcp-lazy daemon ──stdio──▶ real server
 (Claude Code,         (one per server entry,                 (one per user,            (one per session,
- Codex, opencode)      ~2.7 MB, std-only Rust)                shared by all clients)     only while used)
+ Codex, opencode)      ~2.7 MB, single binary)                shared by all clients)     only while used)
 ```
 
 - `mcp-lazy connect NAME` is what the client runs. It forwards stdin/stdout to
-  the daemon over `$XDG_RUNTIME_DIR/mcp-lazy.sock`, starting the daemon if needed.
+  the daemon, starting the daemon if needed. On Linux and macOS that is a Unix
+  socket (`$XDG_RUNTIME_DIR/mcp-lazy.sock`); on Windows, a loopback TCP port
+  guarded by a per-user token (see [Security](#security)).
 - `mcp-lazy daemon` reads `servers.json`, keeps the cache, starts and stops the
   real servers, and exits 10 minutes after its last connection closes.
 - Each client session gets its own real server process, so open documents and
@@ -121,22 +123,79 @@ open session whose server is not running sees the change within 30 seconds.
 
 ## Install
 
+Prebuilt binaries for Linux (x86_64, aarch64; static, any distribution), macOS
+(Intel, Apple silicon) and Windows (x86_64) are on the
+[releases page](https://github.com/oxakromax/mcp-lazy/releases).
+
+**Linux and macOS** (installs to `~/.local/bin`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/oxakromax/mcp-lazy/main/install.sh | sh
+```
+
+**Windows** (PowerShell; installs to `%LOCALAPPDATA%\Programs\mcp-lazy` and adds it
+to your user `PATH`):
+
+```powershell
+irm https://raw.githubusercontent.com/oxakromax/mcp-lazy/main/install.ps1 | iex
+```
+
+Both scripts check the binary against the release's `SHA256SUMS`.
+`MCP_LAZY_VERSION=v0.2.0` picks a release and `MCP_LAZY_INSTALL_DIR` the folder.
+
+**By hand:** download `mcp-lazy-<os>-<arch>` and `SHA256SUMS` from a release,
+check it (`sha256sum -c --ignore-missing SHA256SUMS`, or
+`Get-FileHash` on Windows), make it executable and put it on your `PATH` as
+`mcp-lazy` (`mcp-lazy.exe` on Windows).
+
+**From source** (Rust 1.89 or newer):
+
 ```bash
 cargo install --git https://github.com/oxakromax/mcp-lazy
 ```
 
-Or build a clone with `cargo build --release` and put `target/release/mcp-lazy`
-on your `PATH`. Needs Rust 1.89 or newer and has one dependency (`serde_json`).
+Linux is what mcp-lazy is used on day to day. The test suite runs on Linux,
+macOS and Windows in CI.
 
-Tested on Linux. It only uses Unix sockets and process groups, so macOS should
-work, but it has not been tested there yet. Windows is not supported yet.
+## Update
+
+```bash
+mcp-lazy update            # install the newest release
+mcp-lazy update --check    # only say whether there is one
+mcp-lazy update --version v0.2.0   # a given release (also pre-releases or older ones)
+```
+
+`update` downloads the release for your platform, checks that `SHA256SUMS` is
+signed by the mcp-lazy release key built into your binary (and was signed for
+that very release), checks the binary's SHA-256 and that it runs, and only then
+replaces the executable in one atomic step. On Windows, where a running `.exe`
+cannot be overwritten, the old one is moved aside to `mcp-lazy.exe.old` and
+removed later. Then it asks the daemon to hand over: the daemon stops taking new
+connections and exits when its open sessions end; new sessions start the new
+version. Nothing that is running is interrupted. It needs `curl`, which comes
+with macOS and Windows 10 or newer.
+
+If you installed with a package manager or into a folder you cannot write to
+(such as `/usr/local/bin`), update it the way you installed it instead.
+
+Once a day, `mcp-lazy connect` looks for a newer release in the background. If
+there is one it only says so: a line on its stderr (clients keep it in their MCP
+logs) and in `daemon.log`. Set `MCP_LAZY_AUTO_UPDATE=1` to have it install the
+update by itself instead, or `MCP_LAZY_NO_UPDATE_CHECK=1` to turn the check off.
+Setting `GITHUB_TOKEN` avoids GitHub's limit on anonymous API calls on shared
+networks; it is sent only to `api.github.com`.
 
 ## Configure
 
 ### 1. Define the servers
 
 `mcp-lazy import claude --write` writes this file for you. By hand, it lives at
-`$XDG_CONFIG_HOME/mcp-lazy/servers.json` (usually `~/.config/mcp-lazy/servers.json`).
+
+| | |
+|---|---|
+| Linux, macOS | `$XDG_CONFIG_HOME/mcp-lazy/servers.json` (usually `~/.config/mcp-lazy/servers.json`) |
+| Windows | `%APPDATA%\mcp-lazy\servers.json` |
+
 Any stdio MCP server works: whatever you would put in your client's `command` and
 `args` goes here instead.
 
@@ -171,7 +230,8 @@ Any stdio MCP server works: whatever you would put in your client's `command` an
 **Secrets.** In `command`, `args`, `env` and `cwd`, `${NAME}` is replaced by an
 environment variable and `{file:/path/to/secret}` by that file's contents (without
 the trailing newline; `~/` works). Keep secret files `chmod 600`; mcp-lazy warns
-in its log when other users can read one. A missing variable or file is reported
+in its log when other users can read one (on Windows, keep them inside your user
+profile, which only you can read). A missing variable or file is reported
 to the client when it connects. Write `$${` or `{{file:` for a literal `${` or
 `{file:`.
 
@@ -190,6 +250,10 @@ client session that started it. For values that must not depend on that, prefer
 Server names may use letters, digits, `-`, `_` and `.`. Changes to existing
 entries reach open sessions without a restart; a new entry needs a new session
 with `connect`, or none with [`hub`](#connect-or-hub).
+
+On Windows, `command` is looked up like the shell does, so `"command": "npx"`
+finds `npx.cmd`; `"cmd", ["/c", "npx", ...]` works as well. Use `\\` or `/` in
+JSON paths.
 
 > **Package runners (`npx`, `uvx`, ...).** mcp-lazy notices an update only when
 > something in the cache key changes. With an unpinned package (`npx -y some-server`)
@@ -345,12 +409,27 @@ claude mcp add --scope user hub -- mcp-lazy hub --except big    # all but these
   them open another. The hub avoids this at the cost of prefixed names.
 - Before the real server starts, notifications from the client (for example
   `notifications/roots/list_changed`) are dropped, and `logging/setLevel` starts it.
-- Everything runs as your user. The socket is created with mode `0600` inside
-  `$XDG_RUNTIME_DIR`.
+- Log: `~/.cache/mcp-lazy/daemon.log` (`%LOCALAPPDATA%\mcp-lazy\daemon.log` on
+  Windows); see [Troubleshooting](#troubleshooting).
+
+### Security
+
+Everything runs as your user, and only your user can talk to the daemon:
+
+- **Linux, macOS:** the socket is created with mode `0600` inside
+  `$XDG_RUNTIME_DIR` (or a `0700` folder in the temp dir).
+- **Windows:** the daemon listens on `127.0.0.1` on a port the system picks and
+  writes `PORT TOKEN` to `%LOCALAPPDATA%\mcp-lazy\run\mcp-lazy.endpoint`, a
+  folder only you (and administrators) can read. Every connection must send that
+  random 256-bit token first, or it is dropped. Other users of the machine can
+  see the port but cannot use it.
+- **Updates** trust the release key built into the binary, not the download
+  channel; see [Update](#update).
 
 ## Troubleshooting
 
-**Where is the log?** `~/.cache/mcp-lazy/daemon.log` has the daemon's messages
+**Where is the log?** `~/.cache/mcp-lazy/daemon.log` (on Windows
+`%LOCALAPPDATA%\mcp-lazy\daemon.log`) has the daemon's messages
 and every server's stderr. When the daemon starts and the log is over 5 MB, it is
 moved to `daemon.log.1`.
 
@@ -358,19 +437,23 @@ moved to `daemon.log.1`.
 cause and the server's last stderr lines. `mcp-lazy warmup NAME` shows the same
 from the terminal. The log has every line, prefixed with the server's name.
 
-**I upgraded mcp-lazy and nothing changed.** A daemon that is still running is
-the old version until it exits (10 minutes after its last connection). Stop it
-to use the new one right away; open sessions then need a restart:
+**I upgraded mcp-lazy and nothing changed.** `mcp-lazy update` hands over to the
+new version by itself. After any other kind of upgrade (or from a version older
+than 0.2.0), a daemon that is still running is the old version until it exits
+(10 minutes after its last connection). Stop it to use the new one right away;
+open sessions then need a restart:
 
 ```bash
-pkill -f 'mcp-lazy daemon'
+pkill -f 'mcp-lazy daemon'                                   # Linux, macOS
+Get-Process mcp-lazy | Stop-Process                          # Windows (PowerShell)
 ```
 
 An old daemon does not know `hub` and closes such connections.
 
-**The connection takes 15 seconds and then fails.** The socket path
-(`$XDG_RUNTIME_DIR/mcp-lazy.sock`) must be shorter than 108 bytes, a Unix limit.
-Point `XDG_RUNTIME_DIR` at a shorter directory.
+**The connection takes 15 seconds and then fails.** On Linux and macOS, the socket
+path (`$XDG_RUNTIME_DIR/mcp-lazy.sock`) must be shorter than 108 bytes (104 on
+macOS). Point `XDG_RUNTIME_DIR` at a shorter directory. On Windows, check that
+nothing blocks connections to `127.0.0.1`.
 
 **The tool list is out of date.** See the note on package runners under
 [Define the servers](#1-define-the-servers). Deleting `~/.cache/mcp-lazy/*.json`
@@ -387,13 +470,19 @@ pkill -f 'mcp-lazy daemon'
 rm -rf ~/.config/mcp-lazy ~/.cache/mcp-lazy   # optional: remove its files
 ```
 
+On Windows: `Get-Process mcp-lazy | Stop-Process`, then optionally remove
+`%APPDATA%\mcp-lazy` and `%LOCALAPPDATA%\mcp-lazy`.
+
 ## Environment
 
 | variable | default | |
 |---|---|---|
 | `MCP_LAZY_CONFIG` | `$XDG_CONFIG_HOME/mcp-lazy/servers.json` | server definitions |
 | `MCP_LAZY_DAEMON_IDLE` | `600` | seconds the daemon stays up with no connections |
-| `MCP_LAZY_UPDATE_CHECK` | `30` | seconds between update checks per session |
+| `MCP_LAZY_UPDATE_CHECK` | `30` | seconds between checks for updated servers, per session |
+| `MCP_LAZY_NO_UPDATE_CHECK` | unset | `1` turns off the daily check for a new mcp-lazy release |
+| `MCP_LAZY_AUTO_UPDATE` | unset | `1` installs a new release by itself instead of only saying so |
+| `MCP_LAZY_TRANSPORT` | `unix` (Windows: `tcp`) | `tcp` uses the Windows transport on Linux/macOS too (for testing) |
 
 ## Development
 
@@ -407,7 +496,40 @@ and restart, long calls outliving the idle timer, update notifications, `run`
 with the client's environment, secret expansion, errors from crashing or missing
 servers, `status` and `warmup`; and, for the hub, routing by prefix, each server
 starting on its own first call, prompt and resource prefixes, `--only`/`--except`,
-and servers added and removed while a session is open.
+and servers added and removed while a session is open;
+both transports, the daemon hand-over, and `mcp-lazy update` against a local fake
+release signed with a test key (good, forged and replayed signatures). CI runs
+`cargo fmt --check`, `cargo clippy` and the tests on Linux, macOS and Windows,
+plus a build with the minimum Rust version.
+
+### Publishing a release
+
+1. Set `version` in `Cargo.toml` (for example `0.2.0`, or `0.2.0-rc.1` for a
+   pre-release), commit, and push to `main`.
+2. Tag that commit and push the tag:
+
+   ```bash
+   git tag v0.2.0 && git push origin v0.2.0
+   ```
+
+The [release workflow](.github/workflows/release.yml) checks the tag matches
+`Cargo.toml`, builds the five binaries, writes `SHA256SUMS`, signs it with the
+minisign key in the `MINISIGN_SECRET_KEY` repository secret (trusted comment
+`mcp-lazy vX.Y.Z`), refuses to publish if that key is not the one in
+`src/update.rs`, and creates the GitHub release (a pre-release when the tag has a
+`-`). Then it installs the release with `install.sh` / `install.ps1` on Linux,
+macOS and Windows and runs `mcp-lazy update --force` on each, so a broken
+release shows up at once.
+
+The public key is in `src/update.rs` and `install.sh`. A new key needs a release
+of a binary that trusts it before it can sign anything.
+
+Why a workflow of its own rather than `cargo-dist`: cargo-dist brings installers
+and an updater, but the updater is a separate program (or library) with its own
+HTTP and TLS stack, and the generated workflow is meant to be regenerated rather
+than edited by hand. Here the release is one short workflow, `update` lives in
+the same binary and adds two small dependencies (`minisign-verify`, `getrandom`),
+and every release is signed with a key the binary itself checks.
 
 ## License
 

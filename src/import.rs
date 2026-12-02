@@ -49,7 +49,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     let paths = Paths::new()?;
-    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
+    let home = crate::paths::home()?;
     let claude_path = file.unwrap_or_else(|| home.join(".claude.json"));
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let exe_str = exe.to_string_lossy().to_string();
