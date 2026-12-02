@@ -3,7 +3,7 @@
 //! `cargo test --features test-support`.
 #![cfg(feature = "test-support")]
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::Read;
 use std::io::{BufRead, BufReader, Write};
@@ -58,8 +58,11 @@ impl World {
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env("HOME", &self.root)
+            .env("USERPROFILE", &self.root)
             .env("MCP_LAZY_DAEMON_IDLE", "1")
             .env("MCP_LAZY_UPDATE_CHECK", "1")
+            .env("MCP_LAZY_AUTO_IMPORT_CHECK", "1")
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -137,10 +140,10 @@ impl World {
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    if tx.send(v).is_err() {
-                        break;
-                    }
+                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && tx.send(v).is_err()
+                {
+                    break;
                 }
             }
         });
@@ -420,11 +423,7 @@ fn asset() -> String {
 
 fn file_url(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
-    if s.starts_with('/') {
-        format!("file://{s}")
-    } else {
-        format!("file:///{s}")
-    }
+    if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
 }
 
 fn b64(data: &[u8]) -> String {
@@ -799,5 +798,192 @@ fn warmup_fills_the_cache_before_any_client() {
     c.init();
     assert_eq!(c.tool_names(2), ["echo", "sleep"]);
     assert_eq!(w.starts(), 1, "the client was served from the warmed cache");
+    c.close();
+}
+
+// ---------------------------------------------------------------------------
+// lifetime tool and keep/stop
+
+fn call_lifetime(c: &mut Client, id: u64, args: Value) -> (String, bool) {
+    let r = c.request(id, "tools/call", json!({"name": "mcp_lazy_lifetime", "arguments": args}));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    (text, r["result"]["isError"] == true)
+}
+
+#[test]
+fn the_lifetime_tool_extends_and_stops_a_server() {
+    let w = World::new("lifetime");
+    w.servers(json!({
+        "fake": w.fake(json!({"idle_timeout": 1, "lifetime_tool": true})),
+        "plain": w.named("plain", "x", false)
+    }));
+    let mut c = w.client("fake");
+    let init = c.init();
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("mcp_lazy_lifetime"), "{init}");
+    assert_eq!(c.tool_names(2), ["echo", "sleep", "mcp_lazy_lifetime"]);
+
+    c.request(3, "tools/call", json!({"name": "echo", "arguments": {}}));
+    assert_eq!(w.starts(), 2);
+    // While live, the real server's own tools/list also gets the tool.
+    assert_eq!(c.tool_names(4), ["echo", "sleep", "mcp_lazy_lifetime"]);
+
+    let (text, err) = call_lifetime(&mut c, 5, json!({"action": "extend", "minutes": 1}));
+    assert!(!err && text.contains("kept up"), "{text}");
+    thread::sleep(Duration::from_millis(2500));
+    assert!(!w.log().contains("after 1s idle"), "the extension should hold off the idle stop: {}", w.log());
+    let (text, _) = call_lifetime(&mut c, 6, json!({"action": "status"}));
+    assert!(text.contains("is running"), "{text}");
+
+    let (text, err) = call_lifetime(&mut c, 7, json!({"action": "stop"}));
+    assert!(!err && text.contains("stopped"), "{text}");
+    assert!(w.log().contains("stopping the real server on request"));
+    let (text, _) = call_lifetime(&mut c, 8, json!({"action": "status"}));
+    assert!(text.contains("not running"), "{text}");
+    c.request(9, "tools/call", json!({"name": "echo", "arguments": {}}));
+    assert_eq!(w.starts(), 3, "the next call started it again");
+
+    let (text, err) = call_lifetime(&mut c, 10, json!({"action": "extend", "minutes": 9999}));
+    assert!(err && text.contains("between 1 and 240"), "{text}");
+
+    // Off by default.
+    let mut p = w.client("plain");
+    p.init();
+    assert_eq!(p.tool_names(2), ["x"]);
+    c.close();
+    p.close();
+}
+
+#[test]
+fn the_hub_offers_one_lifetime_tool_for_the_servers_that_enable_it() {
+    let w = World::new("hublife");
+    let mut one = w.named("one", "a", false);
+    one["lifetime_tool"] = json!(true);
+    w.servers(json!({"one": one, "two": w.named("two", "b", false)}));
+    let mut h = w.hub(&[]);
+    let init = h.init();
+    assert!(
+        init["result"]["instructions"].as_str().unwrap().contains("For one, use the `mcp_lazy_lifetime`"),
+        "{init}"
+    );
+    let r = h.request(2, "tools/list", json!({}));
+    let tool = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "mcp_lazy_lifetime").cloned();
+    let tool = tool.expect("the hub lists the lifetime tool");
+    assert_eq!(tool["inputSchema"]["properties"]["server"]["enum"], json!(["one"]));
+
+    let (text, err) = call_lifetime(&mut h, 3, json!({"server": "two", "action": "status"}));
+    assert!(err && text.contains("must be one of: one"), "{text}");
+    let (text, err) = call_lifetime(&mut h, 4, json!({"server": "one", "action": "extend", "minutes": 5}));
+    assert!(!err && text.contains("kept up"), "{text}");
+    h.close();
+}
+
+#[test]
+fn keep_and_stop_from_the_terminal() {
+    let w = World::new("keepstop");
+    w.servers(json!({"fake": w.fake(json!({"idle_timeout": 1}))}));
+    let mut c = w.client("fake");
+    c.init();
+    c.request(2, "tools/call", json!({"name": "echo", "arguments": {}}));
+
+    let out = w.command_with(&["keep", "fake", "2m"]).stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    thread::sleep(Duration::from_millis(2500));
+    let state = |w: &World| {
+        let out = w.command_with(&["status", "--json"]).stdin(Stdio::null()).output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["sessions"][0]["state"].as_str().unwrap_or_default().to_string()
+    };
+    assert_eq!(state(&w), "running", "kept past its 1s idle timeout");
+
+    let out = w.command_with(&["stop", "fake"]).stdin(Stdio::null()).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("stopped"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(state(&w), "sleeping");
+
+    let none = w.command_with(&["stop", "nobody"]).stdin(Stdio::null()).output().unwrap();
+    assert!(!none.status.success());
+    assert!(String::from_utf8_lossy(&none.stderr).contains("no open session uses"));
+    c.close();
+}
+
+// ---------------------------------------------------------------------------
+// importing from Gemini CLI and opencode, and auto-import
+
+fn read(path: &std::path::Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn import_from_gemini_and_opencode() {
+    let w = World::new("importers");
+    w.servers(json!({}));
+    let gemini = w.root.join("gemini-settings.json");
+    fs::write(
+        &gemini,
+        json!({
+            "theme": "dark",
+            "mcpServers": {
+                "local": {"command": FAKE, "args": ["--tools", "g"], "env": {"TOKEN": "$MY_TOKEN"}, "trust": true},
+                "remote": {"httpUrl": "https://example.com/mcp"}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = w.command_with(&["import", "gemini", "--write", "--file", gemini.to_str().unwrap()]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("move  local") && text.contains("skip  remote"), "{text}");
+    let g = read(&gemini);
+    assert_eq!(g["theme"], "dark");
+    assert_eq!(g["mcpServers"]["local"], json!({"command": LAZY, "args": ["connect", "local"], "trust": true}));
+    assert_eq!(g["mcpServers"]["remote"], json!({"httpUrl": "https://example.com/mcp"}));
+    let servers = read(&w.root.join("config/mcp-lazy/servers.json"));
+    assert_eq!(servers["local"]["env"]["TOKEN"], "${MY_TOKEN}", "Gemini's $VAR became ${{VAR}}");
+
+    let opencode = w.root.join("opencode.json");
+    fs::write(
+        &opencode,
+        json!({"mcp": {"oc": {"type": "local", "command": [FAKE, "--tools", "o"], "environment": {"A": "1"}, "enabled": true}}})
+            .to_string(),
+    )
+    .unwrap();
+    let out =
+        w.command_with(&["import", "opencode", "--write", "--file", opencode.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        read(&opencode)["mcp"]["oc"],
+        json!({"type": "local", "command": [LAZY, "connect", "oc"], "enabled": true})
+    );
+    let servers = read(&w.root.join("config/mcp-lazy/servers.json"));
+    assert_eq!(servers["oc"], json!({"command": FAKE, "args": ["--tools", "o"], "env": {"A": "1"}}));
+
+    // The imported entry works through mcp-lazy.
+    let mut c = w.client("oc");
+    c.init();
+    assert_eq!(c.tool_names(2), ["o"]);
+    c.close();
+}
+
+#[test]
+fn auto_import_moves_a_server_added_while_the_daemon_runs() {
+    let w = World::new("autoimport");
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    let claude = w.root.join(".claude.json");
+    fs::write(&claude, json!({"numStartups": 3, "mcpServers": {}}).to_string()).unwrap();
+    let out = w.command_with(&["auto-import", "claude"]).stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // A session keeps the daemon up; then a new server is added to Claude Code.
+    let mut c = w.client("fake");
+    c.init();
+    let mut doc = read(&claude);
+    doc["mcpServers"]["late"] = json!({"type": "stdio", "command": FAKE, "args": ["--tools", "l"], "env": {}});
+    fs::write(&claude, doc.to_string()).unwrap();
+
+    let moved = wait_until(Duration::from_secs(10), || read(&claude)["mcpServers"]["late"]["command"] == LAZY);
+    assert!(moved, "not imported: {}\n{}", read(&claude), w.log());
+    assert_eq!(read(&claude)["numStartups"], 3, "the rest of the file is untouched");
+    assert_eq!(read(&w.root.join("config/mcp-lazy/servers.json"))["late"]["args"], json!(["--tools", "l"]));
+    assert!(w.log().contains("auto-import: claude: moved late"), "{}", w.log());
+    assert!(w.root.join(".claude.json.bak-mcp-lazy-auto").exists());
     c.close();
 }

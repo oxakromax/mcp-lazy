@@ -2,7 +2,7 @@
 
 use crate::log::log;
 use crate::proc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -26,13 +26,16 @@ pub struct Spec {
     /// The whole environment to start from instead of the daemon's own
     /// (`mcp-lazy run` passes the client's). Not part of the cache key.
     pub base_env: Option<BTreeMap<String, String>>,
+    /// Offer the `mcp_lazy_lifetime` tool for this server.
+    pub lifetime_tool: bool,
 }
 
 pub const DEFAULT_IDLE_SECS: u64 = 1800;
 const STDERR_LINES: usize = 20;
 const STDERR_LINE_MAX: usize = 400;
 
-/// Expand `${NAME}` (an environment variable) and `{file:PATH}` (a file's
+/// Expand `${NAME}` (an environment variable; `${NAME:-default}` falls back when unset
+/// or empty) and `{file:PATH}` (a file's
 /// contents, without the trailing newline; `~/` means the home directory).
 /// `$${` and `{{file:` are written as `${` and `{file:` without expanding.
 pub fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
@@ -69,13 +72,22 @@ pub fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String, S
             rest[body_start..].find('}').ok_or_else(|| format!("unclosed `{}` in {s:?}", &rest[at..body_start]))?;
         let body = &rest[body_start..body_start + close];
         if is_var {
-            let valid = !body.is_empty()
-                && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                && !body.as_bytes()[0].is_ascii_digit();
+            // `${NAME:-default}` uses `default` when NAME is unset or empty.
+            let (name, default) = match body.split_once(":-") {
+                Some((n, d)) => (n, Some(d)),
+                None => (body, None),
+            };
+            let valid = !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !name.as_bytes()[0].is_ascii_digit();
             if !valid {
                 return Err(format!("`${{{body}}}` is not a variable name"));
             }
-            let value = var(body).ok_or_else(|| format!("environment variable {body} is not set"))?;
+            let value = match (var(name).filter(|v| !v.is_empty() || default.is_none()), default) {
+                (Some(v), _) => v,
+                (None, Some(d)) => d.to_string(),
+                (None, None) => return Err(format!("environment variable {name} is not set")),
+            };
             out.push_str(&value);
         } else {
             out.push_str(&read_secret_file(body)?);
@@ -149,7 +161,21 @@ impl Spec {
                 None => return Err("`idle_timeout` must be a whole number of seconds (0 = never)".into()),
             },
         };
-        Ok(Spec { command, args, env, cwd, key_files: strings("key_files")?, idle_timeout, base_env: None })
+        let lifetime_tool = match obj.get("lifetime_tool") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("`lifetime_tool` must be true or false".into()),
+        };
+        Ok(Spec {
+            command,
+            args,
+            env,
+            cwd,
+            key_files: strings("key_files")?,
+            idle_timeout,
+            base_env: None,
+            lifetime_tool,
+        })
     }
 }
 
@@ -299,7 +325,9 @@ pub fn hint(what: &str, stderr: &[String]) -> Option<&'static str> {
         "cannot find the file",
         "is not recognized as an internal or external command",
     ]) {
-        Some("the command or a file it needs was not found: use an absolute path in servers.json (the daemon's PATH may differ from your shell's)")
+        Some(
+            "the command or a file it needs was not found: use an absolute path in servers.json (the daemon's PATH may differ from your shell's)",
+        )
     } else if has(&["permission denied", "eacces", "os error 13", "access is denied", "os error 5"]) {
         Some("permission denied: check that the command is executable (chmod +x) and the files it uses are readable")
     } else if has(&["unauthorized", "authentication", "invalid token", "invalid api key", "forbidden"]) {
@@ -339,10 +367,11 @@ pub fn read_response(out: &mut BufReader<ChildStdout>, id: &str) -> Result<Value
             Ok(_) => {}
             Err(e) => return Err(format!("reading from the server: {e}")),
         }
-        if let Ok(m) = serde_json::from_slice::<Value>(&line) {
-            if m.get("id") == Some(&want) && (m.get("result").is_some() || m.get("error").is_some()) {
-                return Ok(m);
-            }
+        if let Ok(m) = serde_json::from_slice::<Value>(&line)
+            && m.get("id") == Some(&want)
+            && (m.get("result").is_some() || m.get("error").is_some())
+        {
+            return Ok(m);
         }
     }
 }
@@ -408,6 +437,9 @@ mod tests {
         assert_eq!(expand("cost $${TOKEN}", &vars).unwrap(), "cost ${TOKEN}");
         assert_eq!(expand("{{file:/x}", &vars).unwrap(), "{file:/x}");
         assert!(expand("${MISSING}", &vars).unwrap_err().contains("MISSING is not set"));
+        assert_eq!(expand("${MISSING:-fallback}", &vars).unwrap(), "fallback");
+        assert_eq!(expand("${TOKEN:-fallback}", &vars).unwrap(), "s3cr3t");
+        assert_eq!(expand("${MISSING:-}", &vars).unwrap(), "");
         assert!(expand("${1BAD}", &vars).is_err());
         assert!(expand("${TOKEN", &vars).is_err());
     }
@@ -428,12 +460,14 @@ mod tests {
 
     #[test]
     fn hints() {
-        assert!(hint("cannot start `nope`: No such file or directory (os error 2)", &[])
-            .unwrap()
-            .contains("not found"));
-        assert!(hint("the server closed its output", &["ModuleNotFoundError: No module named 'x'".into()])
-            .unwrap()
-            .contains("dependencies"));
+        assert!(
+            hint("cannot start `nope`: No such file or directory (os error 2)", &[]).unwrap().contains("not found")
+        );
+        assert!(
+            hint("the server closed its output", &["ModuleNotFoundError: No module named 'x'".into()])
+                .unwrap()
+                .contains("dependencies")
+        );
         assert!(hint("x", &["Error: API_KEY environment variable is required".into()]).unwrap().contains("setting"));
         assert_eq!(hint("something odd", &[]), None);
         let windows = "cannot start `/nonexistent/x`: The system cannot find the path specified. (os error 3)";

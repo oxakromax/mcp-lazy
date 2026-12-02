@@ -32,7 +32,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: The tag matches Cargo.toml
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -55,7 +55,7 @@ jobs:
       - name: Runs and reports the tag's version
         if: matrix.target != 'x86_64-apple-darwin'
         run: test "$(dist/${{ matrix.asset }} --version)" = "mcp-lazy ${GITHUB_REF_NAME#v}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
@@ -67,8 +67,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -108,7 +108,7 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
       MCP_LAZY_NO_UPDATE_CHECK: "1"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install (install.sh) and update in place
         if: runner.os != 'Windows'
         run: |

@@ -3,7 +3,7 @@
 use crate::log::log;
 use crate::proc;
 use crate::server::{self, Spec};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -183,12 +183,12 @@ impl Cache {
             Arc::clone(m.entry(name.to_string()).or_default())
         };
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        if let Ok(text) = fs::read(&path) {
-            if let Ok(v) = serde_json::from_slice::<Value>(&text) {
-                if v.get("initialize").is_some() && v.get("lists").is_some() {
-                    return Ok(v);
-                }
-            }
+        if let Ok(text) = fs::read(&path)
+            && let Ok(v) = serde_json::from_slice::<Value>(&text)
+            && v.get("initialize").is_some()
+            && v.get("lists").is_some()
+        {
+            return Ok(v);
         }
         let data = probe(name, spec, init_params)?;
         fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;

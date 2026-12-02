@@ -6,6 +6,7 @@ mod connect;
 mod daemon;
 mod hub;
 mod import;
+mod lifetime;
 mod log;
 mod paths;
 mod proc;
@@ -28,12 +29,17 @@ USAGE:
   mcp-lazy hub [--only a,b] [--except a,b]
                               one MCP entry for all servers, tools named
                               <server>__<tool>; picks up added servers
-  mcp-lazy import claude      move Claude Code's stdio servers to mcp-lazy
+  mcp-lazy import claude|gemini|opencode
         [--write] [--only a,b] [--except a,b] [--file PATH]
+                              move a client's stdio servers to mcp-lazy
                               (shows what it would do unless --write)
+  mcp-lazy auto-import [off | CLIENT... [--except a,b]]
+                              keep moving servers added to those clients later
   mcp-lazy update             install the newest release
         [--check] [--version vX.Y.Z] [--force]
   mcp-lazy status [--json]    which servers are running, their memory and idle time
+  mcp-lazy keep NAME DURATION keep NAME running at least that long (90m, 2h; off)
+  mcp-lazy stop NAME          stop NAME now in every session (unsaved state is lost)
   mcp-lazy warmup [--force] [NAME...]
                               fill the cache now, so first sessions start faster
   mcp-lazy daemon             the shared daemon (started by `connect` when needed)
@@ -42,7 +48,7 @@ USAGE:
 Servers are defined in servers.json: $XDG_CONFIG_HOME/mcp-lazy/ (Linux, macOS;
 usually ~/.config/mcp-lazy/) or %APPDATA%\\mcp-lazy\\ (Windows):
   { \"name\": { \"command\": \"...\", \"args\": [], \"env\": {}, \"cwd\": null,
-               \"key_files\": [], \"idle_timeout\": 1800 } }
+               \"key_files\": [], \"idle_timeout\": 1800, \"lifetime_tool\": false } }
 Strings may use ${VAR} (environment) and {file:PATH} (a file's contents).
 ";
 
@@ -54,12 +60,14 @@ fn main() -> ExitCode {
         Some("hub") => hub::run(&args[1..]),
         Some("status") => cli::status(&args[1..]),
         Some("warmup") => cli::warmup(&args[1..]),
+        Some(cmd @ ("keep" | "stop")) => cli::lifetime(cmd, &args[1..]),
         Some("daemon") if args.len() == 1 => {
             update::cleanup_old();
             daemon::run()
         }
         Some("update") => update::run(&args[1..]),
         Some("import") => import::run(&args[1..]),
+        Some("auto-import") => import::auto_import_cmd(&args[1..]),
         Some("--version" | "-V") => {
             println!("mcp-lazy {}", env!("CARGO_PKG_VERSION"));
             Ok(())
