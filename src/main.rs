@@ -1,0 +1,56 @@
+//! mcp-lazy: start stdio MCP servers only when a tool is actually called.
+
+mod cache;
+mod connect;
+mod daemon;
+mod import;
+mod log;
+mod paths;
+mod server;
+
+use std::env;
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+mcp-lazy — start stdio MCP servers only when a tool is actually called
+
+USAGE:
+  mcp-lazy connect <name>     what your MCP client runs instead of the server
+  mcp-lazy import claude      move Claude Code's stdio servers to mcp-lazy
+        [--write] [--only a,b] [--except a,b] [--file PATH]
+                              (shows what it would do unless --write)
+  mcp-lazy daemon             the shared daemon (started by `connect` when needed)
+  mcp-lazy --version
+
+Servers are defined in $XDG_CONFIG_HOME/mcp-lazy/servers.json:
+  { \"name\": { \"command\": \"...\", \"args\": [], \"env\": {}, \"cwd\": null,
+               \"key_files\": [], \"idle_timeout\": 1800 } }
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("connect") if args.len() == 2 => connect::run(&args[1]),
+        Some("daemon") if args.len() == 1 => daemon::run(),
+        Some("import") => import::run(&args[1..]),
+        Some("--version" | "-V") => {
+            println!("mcp-lazy {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("--help" | "-h" | "help") => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        _ => {
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("mcp-lazy: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

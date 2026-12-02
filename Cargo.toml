@@ -1,0 +1,34 @@
+[package]
+name = "mcp-lazy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Start stdio MCP servers only when a tool is actually called"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/oxakromax/mcp-lazy"
+readme = "README.md"
+keywords = ["mcp", "model-context-protocol", "lazy", "proxy", "claude"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+serde_json = "1"
+
+[features]
+# Builds the fake MCP server used by the integration tests.
+test-support = []
+
+[[bin]]
+name = "mcp-lazy"
+path = "src/main.rs"
+
+[[bin]]
+name = "mcp-lazy-fake-server"
+path = "src/bin/fake_server.rs"
+required-features = ["test-support"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
