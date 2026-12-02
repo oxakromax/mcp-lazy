@@ -14,6 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -67,12 +68,15 @@ pub fn run(name: &str) -> Result<(), String> {
 /// what this connection is for). `label` names it in error messages.
 pub fn run_with(header: &str, label: &str) -> Result<(), String> {
     let paths = Paths::new()?;
-    let sock = connect(&paths)?;
+    let sock = Arc::new(connect(&paths)?);
     update::check_in_background(&paths);
-    let mut to_daemon = sock.try_clone().map_err(|e| e.to_string())?;
-    to_daemon.write_all(header.as_bytes()).map_err(|e| format!("the daemon closed the connection: {e}"))?;
+    (&*sock).write_all(header.as_bytes()).map_err(|e| format!("the daemon closed the connection: {e}"))?;
 
-    // client -> daemon; end of stdin becomes a write shutdown.
+    // client -> daemon; end of stdin becomes a write shutdown. Both directions
+    // use the one socket: on Windows, a `try_clone` duplicate of a socket from
+    // a non-blocking connect can fail `shutdown` with "not connected", and the
+    // daemon would never see the client go.
+    let to_daemon = Arc::clone(&sock);
     thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         let mut buf = vec![0u8; 64 * 1024];
@@ -80,22 +84,25 @@ pub fn run_with(header: &str, label: &str) -> Result<(), String> {
             match stdin.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if to_daemon.write_all(&buf[..n]).is_err() {
+                    if (&*to_daemon).write_all(&buf[..n]).is_err() {
                         break;
                     }
                 }
             }
         }
-        let _ = to_daemon.shutdown(Shutdown::Write);
+        if to_daemon.shutdown(Shutdown::Write).is_err() {
+            // The daemon cannot be told that the client is gone: closing the
+            // connection, by exiting, is the only way left to tell it.
+            std::process::exit(0);
+        }
     });
 
     // daemon -> client; ends when the daemon closes.
-    let mut from_daemon = sock;
     let mut stdout = io::stdout().lock();
     let mut buf = vec![0u8; 64 * 1024];
     let mut received = 0usize;
     loop {
-        match from_daemon.read(&mut buf) {
+        match (&*sock).read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 received += n;

@@ -54,6 +54,10 @@ Strings may use ${VAR} (environment) and {file:PATH} (a file's contents).
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if let Some("connect" | "run" | "hub" | "daemon") = args.first().map(String::as_str) {
+        // First thing, before anything is started: see `proc::handle_hygiene`.
+        proc::handle_hygiene();
+    }
     let result = match args.first().map(String::as_str) {
         Some("connect") if args.len() == 2 => connect::run(&args[1]),
         Some("run") => connect::run_adhoc(&args[1..]),
