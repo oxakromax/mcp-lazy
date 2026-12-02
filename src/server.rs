@@ -35,7 +35,8 @@ pub const DEFAULT_IDLE_SECS: u64 = 1800;
 const STDERR_LINES: usize = 20;
 const STDERR_LINE_MAX: usize = 400;
 
-/// Expand `${NAME}` (an environment variable) and `{file:PATH}` (a file's
+/// Expand `${NAME}` (an environment variable; `${NAME:-default}` falls back when unset
+/// or empty) and `{file:PATH}` (a file's
 /// contents, without the trailing newline; `~/` means the home directory).
 /// `$${` and `{{file:` are written as `${` and `{file:` without expanding.
 pub fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
@@ -72,13 +73,22 @@ pub fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String, S
             rest[body_start..].find('}').ok_or_else(|| format!("unclosed `{}` in {s:?}", &rest[at..body_start]))?;
         let body = &rest[body_start..body_start + close];
         if is_var {
-            let valid = !body.is_empty()
-                && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                && !body.as_bytes()[0].is_ascii_digit();
+            // `${NAME:-default}` uses `default` when NAME is unset or empty.
+            let (name, default) = match body.split_once(":-") {
+                Some((n, d)) => (n, Some(d)),
+                None => (body, None),
+            };
+            let valid = !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !name.as_bytes()[0].is_ascii_digit();
             if !valid {
                 return Err(format!("`${{{body}}}` is not a variable name"));
             }
-            let value = var(body).ok_or_else(|| format!("environment variable {body} is not set"))?;
+            let value = match (var(name).filter(|v| !v.is_empty() || default.is_none()), default) {
+                (Some(v), _) => v,
+                (None, Some(d)) => d.to_string(),
+                (None, None) => return Err(format!("environment variable {name} is not set")),
+            };
             out.push_str(&value);
         } else {
             out.push_str(&read_secret_file(body)?);
@@ -410,6 +420,9 @@ mod tests {
         assert_eq!(expand("cost $${TOKEN}", &vars).unwrap(), "cost ${TOKEN}");
         assert_eq!(expand("{{file:/x}", &vars).unwrap(), "{file:/x}");
         assert!(expand("${MISSING}", &vars).unwrap_err().contains("MISSING is not set"));
+        assert_eq!(expand("${MISSING:-fallback}", &vars).unwrap(), "fallback");
+        assert_eq!(expand("${TOKEN:-fallback}", &vars).unwrap(), "s3cr3t");
+        assert_eq!(expand("${MISSING:-}", &vars).unwrap(), "");
         assert!(expand("${1BAD}", &vars).is_err());
         assert!(expand("${TOKEN", &vars).is_err());
     }

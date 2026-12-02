@@ -25,9 +25,12 @@ USAGE:
   mcp-lazy hub [--only a,b] [--except a,b]
                               one MCP entry for all servers, tools named
                               <server>__<tool>; picks up added servers
-  mcp-lazy import claude      move Claude Code's stdio servers to mcp-lazy
+  mcp-lazy import claude|gemini|opencode
         [--write] [--only a,b] [--except a,b] [--file PATH]
+                              move a client's stdio servers to mcp-lazy
                               (shows what it would do unless --write)
+  mcp-lazy auto-import [off | CLIENT... [--except a,b]]
+                              keep moving servers added to those clients later
   mcp-lazy status [--json]    which servers are running, their memory and idle time
   mcp-lazy keep NAME DURATION keep NAME running at least that long (90m, 2h; off)
   mcp-lazy stop NAME          stop NAME now in every session (unsaved state is lost)
@@ -53,6 +56,7 @@ fn main() -> ExitCode {
         Some(cmd @ ("keep" | "stop")) => cli::lifetime(cmd, &args[1..]),
         Some("daemon") if args.len() == 1 => daemon::run(),
         Some("import") => import::run(&args[1..]),
+        Some("auto-import") => import::auto_import_cmd(&args[1..]),
         Some("--version" | "-V") => {
             println!("mcp-lazy {}", env!("CARGO_PKG_VERSION"));
             Ok(())

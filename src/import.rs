@@ -1,8 +1,13 @@
-//! `mcp-lazy import claude [--write] [--only a,b] [--except a,b] [--file PATH]`
+//! `mcp-lazy import CLIENT [--write] [--only a,b] [--except a,b] [--file PATH]`
 //!
-//! Moves the user-scope stdio servers of Claude Code (`mcpServers` in
-//! ~/.claude.json) into servers.json and points each entry at
-//! `mcp-lazy connect NAME`. Without --write it only shows what it would do.
+//! Moves a client's user-level stdio servers into servers.json and points each
+//! of its entries at `mcp-lazy connect NAME`. Without --write it only shows what
+//! it would do. Clients: `claude` (~/.claude.json), `gemini`
+//! (~/.gemini/settings.json) and `opencode` (~/.config/opencode/opencode.json).
+//!
+//! The same code runs from the daemon for `auto_import` (see settings.json):
+//! quietly, keeping one rolling backup, and only writing the client's file if
+//! nobody changed it while mcp-lazy was working on it.
 
 use crate::cache::valid_name;
 use crate::log::now_utc;
@@ -10,14 +15,200 @@ use crate::paths::Paths;
 use serde_json::{json, Map, Value};
 use std::env;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Client {
+    Claude,
+    Gemini,
+    Opencode,
+}
+
+impl Client {
+    pub fn parse(s: &str) -> Option<Client> {
+        match s {
+            "claude" | "claude-code" => Some(Client::Claude),
+            "gemini" | "gemini-cli" => Some(Client::Gemini),
+            "opencode" => Some(Client::Opencode),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Client::Claude => "claude",
+            Client::Gemini => "gemini",
+            Client::Opencode => "opencode",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Client::Claude => "Claude Code",
+            Client::Gemini => "Gemini CLI",
+            Client::Opencode => "opencode",
+        }
+    }
+
+    pub fn default_path(self) -> Result<PathBuf, String> {
+        let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
+        let config = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+        Ok(match self {
+            Client::Claude => home.join(".claude.json"),
+            Client::Gemini => home.join(".gemini/settings.json"),
+            Client::Opencode => config.unwrap_or_else(|| home.join(".config")).join("opencode/opencode.json"),
+        })
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Client::Opencode => "mcp",
+            _ => "mcpServers",
+        }
+    }
+}
+
+/// A stdio server as servers.json describes it.
+struct Found {
+    command: String,
+    args: Vec<Value>,
+    env: Map<String, Value>,
+    cwd: Option<Value>,
+}
+
+impl Found {
+    fn spec(&self) -> Value {
+        let mut spec = Map::new();
+        spec.insert("command".into(), json!(self.command));
+        spec.insert("args".into(), Value::Array(self.args.clone()));
+        if !self.env.is_empty() {
+            spec.insert("env".into(), Value::Object(self.env.clone()));
+        }
+        if let Some(cwd) = &self.cwd {
+            spec.insert("cwd".into(), cwd.clone());
+        }
+        Value::Object(spec)
+    }
+}
+
+/// Gemini CLI expands `$VAR` as well as `${VAR}`; mcp-lazy only knows the braces.
+fn braces(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'$' && i + 1 < b.len() && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_') {
+            let start = i + 1;
+            let mut j = start;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            out.push_str("${");
+            out.push_str(&s[start..j]);
+            out.push('}');
+            i = j;
+        } else {
+            let ch = s[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn strings(v: Option<&Value>, fix: &dyn Fn(&str) -> String) -> Vec<Value> {
+    v.and_then(Value::as_array)
+        .map(|a| a.iter().map(|x| x.as_str().map(|s| json!(fix(s))).unwrap_or_else(|| x.clone())).collect())
+        .unwrap_or_default()
+}
+
+fn env_map(v: Option<&Value>, fix: &dyn Fn(&str) -> String) -> Map<String, Value> {
+    v.and_then(Value::as_object)
+        .map(|o| {
+            o.iter().map(|(k, x)| (k.clone(), x.as_str().map(|s| json!(fix(s))).unwrap_or_else(|| x.clone()))).collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The stdio server an entry starts, or why it is skipped.
+fn read_entry(client: Client, entry: &Value) -> Result<Found, String> {
+    let obj = entry.as_object().ok_or("not an object")?;
+    let same = |s: &str| s.to_string();
+    match client {
+        Client::Claude => {
+            let kind = obj.get("type").and_then(Value::as_str).unwrap_or("stdio");
+            let command = obj.get("command").and_then(Value::as_str).filter(|_| kind == "stdio");
+            let command = command.ok_or_else(|| format!("not a stdio server ({kind})"))?;
+            Ok(Found {
+                command: command.into(),
+                args: strings(obj.get("args"), &same),
+                env: env_map(obj.get("env"), &same),
+                cwd: None,
+            })
+        }
+        Client::Gemini => {
+            if obj.contains_key("url") || obj.contains_key("httpUrl") {
+                return Err("a remote server".into());
+            }
+            let command = obj.get("command").and_then(Value::as_str).ok_or("no `command`")?;
+            Ok(Found {
+                command: braces(command),
+                args: strings(obj.get("args"), &braces),
+                env: env_map(obj.get("env"), &braces),
+                cwd: obj.get("cwd").filter(|c| c.is_string()).map(|c| json!(braces(c.as_str().unwrap_or("")))),
+            })
+        }
+        Client::Opencode => {
+            let kind = obj.get("type").and_then(Value::as_str).unwrap_or("local");
+            if kind != "local" {
+                return Err(format!("not a local server ({kind})"));
+            }
+            let cmd = obj.get("command").and_then(Value::as_array).ok_or("no `command` list")?;
+            let (first, rest) = cmd.split_first().ok_or("empty `command`")?;
+            let command = first.as_str().ok_or("`command` must hold strings")?;
+            let env = obj.get("environment").or_else(|| obj.get("env"));
+            Ok(Found { command: command.into(), args: rest.to_vec(), env: env_map(env, &same), cwd: None })
+        }
+    }
+}
+
+/// Point a client entry at `mcp-lazy connect NAME`, keeping the client's own settings.
+fn rewrite(client: Client, entry: &mut Value, exe: &str, name: &str) {
+    match client {
+        Client::Claude => *entry = json!({"type": "stdio", "command": exe, "args": ["connect", name], "env": {}}),
+        Client::Gemini => {
+            if let Some(o) = entry.as_object_mut() {
+                o.insert("command".into(), json!(exe));
+                o.insert("args".into(), json!(["connect", name]));
+                o.remove("env");
+                o.remove("cwd");
+            }
+        }
+        Client::Opencode => {
+            if let Some(o) = entry.as_object_mut() {
+                o.insert("command".into(), json!([exe, "connect", name]));
+                o.remove("environment");
+                o.remove("env");
+            }
+        }
+    }
+}
+
+fn is_mcp_lazy(entry: &Value, client: Client, exe: &str) -> bool {
+    let cmd = match client {
+        Client::Opencode => entry.pointer("/command/0").and_then(Value::as_str),
+        _ => entry.get("command").and_then(Value::as_str),
+    };
+    cmd.is_some_and(|c| c == exe || Path::new(c).file_name().is_some_and(|f| f == "mcp-lazy"))
+}
 
 fn read_json(path: &Path) -> Result<Value, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn write_json(path: &Path, v: &Value) -> Result<(), String> {
+pub fn write_json(path: &Path, v: &Value) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -25,101 +216,283 @@ fn write_json(path: &Path, v: &Value) -> Result<(), String> {
     text.push('\n');
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if let Ok(m) = fs::metadata(path) {
+        // Keep the original's permissions (~/.claude.json is 0600).
+        let _ = fs::set_permissions(&tmp, m.permissions());
+    }
     fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn list(arg: Option<String>) -> Option<Vec<String>> {
-    arg.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+fn stamp(path: &Path) -> Option<(i64, i64, u64)> {
+    fs::metadata(path).ok().map(|m| (m.mtime(), m.mtime_nsec(), m.size()))
 }
 
-pub fn run(args: &[String]) -> Result<(), String> {
-    let mut it = args.iter();
-    match it.next().map(String::as_str) {
-        Some("claude") => {}
-        _ => return Err("usage: mcp-lazy import claude [--write] [--only a,b] [--except a,b] [--file PATH]".into()),
-    }
-    let (mut write, mut only, mut except, mut file) = (false, None, None, None);
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--write" => write = true,
-            "--only" => only = list(it.next().cloned()),
-            "--except" => except = list(it.next().cloned()),
-            "--file" => file = it.next().map(PathBuf::from),
-            other => return Err(format!("unknown option {other}")),
+pub struct Options {
+    pub write: bool,
+    pub only: Option<Vec<String>>,
+    pub except: Vec<String>,
+    pub file: Option<PathBuf>,
+    /// Daemon mode: no output, one rolling backup instead of a timestamped one.
+    pub quiet: bool,
+}
+
+pub struct Report {
+    pub moved: Vec<String>,
+    pub backup: Option<PathBuf>,
+}
+
+/// Import one client's servers. Retries when the client rewrites its file meanwhile.
+pub fn import(client: Client, opts: &Options) -> Result<Report, String> {
+    let path = match &opts.file {
+        Some(f) => f.clone(),
+        None => client.default_path()?,
+    };
+    for _attempt in 0..3 {
+        match import_once(client, opts, &path)? {
+            Some(report) => return Ok(report),
+            None => std::thread::sleep(std::time::Duration::from_millis(200)),
         }
     }
-    let paths = Paths::new()?;
-    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
-    let claude_path = file.unwrap_or_else(|| home.join(".claude.json"));
-    let exe = env::current_exe().map_err(|e| e.to_string())?;
-    let exe_str = exe.to_string_lossy().to_string();
+    Err(format!("{} kept changing while mcp-lazy tried to update it; try again", path.display()))
+}
 
-    let mut claude = read_json(&claude_path)?;
+fn import_once(client: Client, opts: &Options, path: &Path) -> Result<Option<Report>, String> {
+    let say = |s: String| {
+        if !opts.quiet {
+            println!("{s}");
+        }
+    };
+    let paths = Paths::new()?;
+    let exe = env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
+    let before = stamp(path).ok_or_else(|| format!("{} not found", path.display()))?;
+    let mut doc = read_json(path)?;
     let mut servers = if paths.config.exists() { read_json(&paths.config)? } else { json!({}) };
     let servers_obj = servers.as_object_mut().ok_or("servers.json must hold an object")?;
-    let entries = claude
-        .get_mut("mcpServers")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| format!("no `mcpServers` in {}", claude_path.display()))?;
+    let Some(entries) = doc.get_mut(client.key()).and_then(Value::as_object_mut) else {
+        say(format!("No `{}` in {}.", client.key(), path.display()));
+        return Ok(Some(Report { moved: Vec::new(), backup: None }));
+    };
 
     let mut moved = Vec::new();
     for (name, entry) in entries.iter_mut() {
-        let skip = |why: &str| println!("  skip  {name}: {why}");
-        if only.as_ref().is_some_and(|o| !o.contains(name)) || except.as_ref().is_some_and(|e| e.contains(name)) {
+        if opts.only.as_ref().is_some_and(|o| !o.contains(name)) || opts.except.contains(name) {
             continue;
         }
-        let Some(obj) = entry.as_object() else { continue };
-        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("stdio");
-        let Some(command) = obj.get("command").and_then(Value::as_str) else {
-            skip(&format!("not a stdio server ({kind})"));
-            continue;
-        };
-        if kind != "stdio" {
-            skip(&format!("not a stdio server ({kind})"));
-            continue;
-        }
-        if command == exe_str || Path::new(command).file_name().is_some_and(|f| f == "mcp-lazy") {
+        let skip = |why: &str| say(format!("  skip  {name}: {why}"));
+        if is_mcp_lazy(entry, client, &exe) {
             skip("already uses mcp-lazy");
             continue;
         }
+        if entry.get("disabled") == Some(&Value::Bool(true)) || entry.get("enabled") == Some(&Value::Bool(false)) {
+            skip("disabled in the client");
+            continue;
+        }
+        let found = match read_entry(client, entry) {
+            Ok(f) => f,
+            Err(why) => {
+                skip(&why);
+                continue;
+            }
+        };
         if !valid_name(name) {
             skip("name must be letters, digits, '-', '_' or '.'");
             continue;
         }
-        if servers_obj.contains_key(name) {
-            skip("already in servers.json (remove it there to import again)");
-            continue;
+        let spec = found.spec();
+        match servers_obj.get(name) {
+            Some(existing) if *existing != spec => {
+                skip("a different server with this name is already in servers.json");
+                continue;
+            }
+            Some(_) => say(format!("  link  {name}: already in servers.json")),
+            None => {
+                servers_obj.insert(name.clone(), spec);
+                say(format!("  move  {name}: {}", found.command));
+            }
         }
-        let mut spec = Map::new();
-        spec.insert("command".into(), json!(command));
-        spec.insert("args".into(), obj.get("args").cloned().unwrap_or_else(|| json!([])));
-        if let Some(env) = obj.get("env").filter(|e| e.as_object().is_some_and(|o| !o.is_empty())) {
-            spec.insert("env".into(), env.clone());
-        }
-        let command = command.to_string();
-        servers_obj.insert(name.clone(), Value::Object(spec));
-        *entry = json!({"type": "stdio", "command": exe_str, "args": ["connect", name], "env": {}});
-        println!("  move  {name}: {command}");
+        rewrite(client, entry, &exe, name);
         moved.push(name.clone());
     }
 
     if moved.is_empty() {
-        println!("Nothing to import.");
-        return Ok(());
+        say("Nothing to import.".into());
+        return Ok(Some(Report { moved, backup: None }));
     }
-    if !write {
-        println!("\nDry run: run again with --write to apply ({} servers).", moved.len());
-        return Ok(());
+    if !opts.write {
+        say(format!("\nDry run: run again with --write to apply ({} servers).", moved.len()));
+        return Ok(Some(Report { moved, backup: None }));
     }
-    let backup = claude_path.with_extension(format!("json.bak-mcp-lazy-{}", now_utc().replace([' ', ':'], "-")));
-    fs::copy(&claude_path, &backup).map_err(|e| format!("backup {}: {e}", backup.display()))?;
+    // The client may have rewritten its file while we worked: then start over.
+    if stamp(path) != Some(before) {
+        return Ok(None);
+    }
+    let backup = if opts.quiet {
+        path.with_extension("json.bak-mcp-lazy-auto")
+    } else {
+        path.with_extension(format!("json.bak-mcp-lazy-{}", now_utc().replace([' ', ':'], "-")))
+    };
+    fs::copy(path, &backup).map_err(|e| format!("backup {}: {e}", backup.display()))?;
     write_json(&paths.config, &servers)?;
-    write_json(&claude_path, &claude)?;
-    println!(
-        "\nMoved {} servers to {}.\nBackup of the old file: {}\nRestart your Claude Code sessions to use them.",
+    if stamp(path) != Some(before) {
+        return Ok(None);
+    }
+    write_json(path, &doc)?;
+    say(format!(
+        "\nMoved {} servers to {}.\nBackup of the old file: {}\nRestart your {} sessions to use them.",
         moved.len(),
         paths.config.display(),
-        backup.display()
+        backup.display(),
+        client.label()
+    ));
+    Ok(Some(Report { moved, backup: Some(backup) }))
+}
+
+fn list(arg: Option<&String>) -> Option<Vec<String>> {
+    arg.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let usage = "usage: mcp-lazy import claude|gemini|opencode [--write] [--only a,b] [--except a,b] [--file PATH]";
+    let client = args.first().and_then(|c| Client::parse(c)).ok_or(usage)?;
+    let mut opts = Options { write: false, only: None, except: Vec::new(), file: None, quiet: false };
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--write" => opts.write = true,
+            "--only" => opts.only = list(it.next()),
+            "--except" => opts.except = list(it.next()).unwrap_or_default(),
+            "--file" => opts.file = it.next().map(PathBuf::from),
+            other => return Err(format!("unknown option {other}; {usage}")),
+        }
+    }
+    import(client, &opts).map(|_| ())
+}
+
+/// `$XDG_CONFIG_HOME/mcp-lazy/settings.json`: `{"auto_import": ["claude"], "auto_import_except": ["x"]}`.
+pub struct Settings {
+    pub auto_import: Vec<Client>,
+    pub except: Vec<String>,
+}
+
+pub fn settings_path(paths: &Paths) -> PathBuf {
+    paths.config.with_file_name("settings.json")
+}
+
+pub fn load_settings(paths: &Paths) -> Settings {
+    let v = read_json(&settings_path(paths)).unwrap_or(Value::Null);
+    let names = |k: &str| -> Vec<String> {
+        v.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
+    };
+    Settings {
+        auto_import: names("auto_import").iter().filter_map(|c| Client::parse(c)).collect(),
+        except: names("auto_import_except"),
+    }
+}
+
+/// `mcp-lazy auto-import [off | CLIENT... [--except a,b]]`: show, set or clear,
+/// and import right away for the clients turned on.
+pub fn auto_import_cmd(args: &[String]) -> Result<(), String> {
+    let paths = Paths::new()?;
+    let path = settings_path(&paths);
+    let mut doc = read_json(&path).unwrap_or_else(|_| json!({}));
+    if !doc.is_object() {
+        doc = json!({});
+    }
+    if args.is_empty() {
+        let s = load_settings(&paths);
+        if s.auto_import.is_empty() {
+            println!("Auto-import is off. Turn it on with: mcp-lazy auto-import claude [gemini opencode]");
+        } else {
+            let names: Vec<&str> = s.auto_import.iter().map(|c| c.name()).collect();
+            println!("Auto-import is on for: {}", names.join(", "));
+            if !s.except.is_empty() {
+                println!("Never imported: {}", s.except.join(", "));
+            }
+        }
+        return Ok(());
+    }
+    if args == ["off"] {
+        doc["auto_import"] = json!([]);
+        write_json(&path, &doc)?;
+        println!("Auto-import is off ({}).", path.display());
+        return Ok(());
+    }
+    let mut clients = Vec::new();
+    let mut except: Option<Vec<String>> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--except" {
+            except = list(it.next());
+            continue;
+        }
+        let c = Client::parse(a).ok_or_else(|| format!("unknown client {a:?}: use claude, gemini or opencode"))?;
+        if !clients.contains(&c) {
+            clients.push(c);
+        }
+    }
+    doc["auto_import"] = json!(clients.iter().map(|c| c.name()).collect::<Vec<_>>());
+    if let Some(e) = &except {
+        doc["auto_import_except"] = json!(e);
+    }
+    write_json(&path, &doc)?;
+    println!(
+        "Auto-import is on for: {} ({}).",
+        clients.iter().map(|c| c.name()).collect::<Vec<_>>().join(", "),
+        path.display()
     );
+    println!("While the daemon runs, new stdio servers in these clients are moved to mcp-lazy within seconds.\n");
+    let except = load_settings(&paths).except;
+    for c in clients {
+        let opts = Options { write: true, only: None, except: except.clone(), file: None, quiet: false };
+        println!("{}:", c.label());
+        match import(c, &opts) {
+            Ok(_) => {}
+            Err(e) if e.ends_with("not found") => println!("  (no config file yet; it will be watched)"),
+            Err(e) => println!("  {e}"),
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_dollar_variables_get_braces() {
+        assert_eq!(braces("$TOKEN"), "${TOKEN}");
+        assert_eq!(braces("Bearer $A_B and ${C}"), "Bearer ${A_B} and ${C}");
+        assert_eq!(braces("cost $5 or $"), "cost $5 or $");
+        assert_eq!(braces("ñ$X"), "ñ${X}");
+    }
+
+    #[test]
+    fn entries_per_client() {
+        let c = read_entry(Client::Claude, &json!({"command": "npx", "args": ["-y", "s"], "env": {"K": "v"}})).unwrap();
+        assert_eq!((c.command.as_str(), c.args.len(), c.env.len()), ("npx", 2, 1));
+        assert!(read_entry(Client::Claude, &json!({"type": "http", "url": "https://x"})).is_err());
+
+        let g = read_entry(Client::Gemini, &json!({"command": "srv", "env": {"K": "$TOKEN"}, "trust": true})).unwrap();
+        assert_eq!(g.env["K"], "${TOKEN}");
+        assert!(read_entry(Client::Gemini, &json!({"httpUrl": "https://x"})).is_err());
+
+        let o = read_entry(
+            Client::Opencode,
+            &json!({"type": "local", "command": ["npx", "-y", "s"], "environment": {"K": "v"}}),
+        )
+        .unwrap();
+        assert_eq!((o.command.as_str(), o.args.len(), o.env.len()), ("npx", 2, 1));
+        assert!(read_entry(Client::Opencode, &json!({"type": "remote", "url": "https://x"})).is_err());
+    }
+
+    #[test]
+    fn rewrites_keep_client_settings() {
+        let mut g = json!({"command": "srv", "args": [], "env": {"K": "v"}, "trust": true, "timeout": 5000});
+        rewrite(Client::Gemini, &mut g, "/bin/mcp-lazy", "srv");
+        assert_eq!(g, json!({"command": "/bin/mcp-lazy", "args": ["connect", "srv"], "trust": true, "timeout": 5000}));
+        let mut o = json!({"type": "local", "command": ["npx"], "environment": {}, "enabled": true});
+        rewrite(Client::Opencode, &mut o, "/bin/mcp-lazy", "x");
+        assert_eq!(o, json!({"type": "local", "command": ["/bin/mcp-lazy", "connect", "x"], "enabled": true}));
+        assert!(is_mcp_lazy(&o, Client::Opencode, "/other/path"));
+    }
 }

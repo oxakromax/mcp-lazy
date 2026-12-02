@@ -12,7 +12,7 @@
 <p align="center">
   <a href="#license"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue"></a>
   <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-1.89%2B-orange">
-  <img alt="Works with Claude Code, Codex and opencode" src="https://img.shields.io/badge/clients-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20opencode-5eead4">
+  <img alt="Works with Claude Code, Codex, opencode and Gemini CLI" src="https://img.shields.io/badge/clients-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20opencode%20%C2%B7%20Gemini%20CLI-5eead4">
 </p>
 
 ---
@@ -40,7 +40,10 @@ The price: the first call to a server waits for it to start (20–200 ms here).
 cargo install --git https://github.com/oxakromax/mcp-lazy
 mcp-lazy import claude            # shows which Claude Code servers it would move
 mcp-lazy import claude --write    # moves them (backs up ~/.claude.json first)
+mcp-lazy auto-import claude       # optional: also move servers you add later
 ```
+
+`gemini` and `opencode` work the same way in place of `claude`.
 
 Restart your Claude Code sessions. Your servers keep their names and tools; they
 just don't run until you use them. For Codex, opencode or by hand, see
@@ -171,7 +174,7 @@ Any stdio MCP server works: whatever you would put in your client's `command` an
 | `lifetime_tool` | `true` adds the [`mcp_lazy_lifetime`](#server-lifetime) tool, so the agent can keep this server up longer or stop it; default `false` |
 
 **Secrets.** In `command`, `args`, `env` and `cwd`, `${NAME}` is replaced by an
-environment variable and `{file:/path/to/secret}` by that file's contents (without
+environment variable (`${NAME:-default}` falls back when it is unset or empty) and `{file:/path/to/secret}` by that file's contents (without
 the trailing newline; `~/` works). Keep secret files `chmod 600`; mcp-lazy warns
 in its log when other users can read one. A missing variable or file is reported
 to the client when it connects. Write `$${` or `{{file:` for a literal `${` or
@@ -201,9 +204,48 @@ with `connect`, or none with [`hub`](#connect-or-hub).
 
 ### 2. Point your client at it
 
-`mcp-lazy import claude` does this for Claude Code's user-scope stdio servers.
-`--only a,b` and `--except a,b` pick servers; remote (http/sse) servers are left
-alone. Close your Claude Code sessions before `--write` and restart them after.
+`mcp-lazy import CLIENT` does this for a client's user-level stdio servers:
+
+| client | file it reads and rewrites |
+|---|---|
+| `claude` | `~/.claude.json` (`mcpServers`) |
+| `gemini` | `~/.gemini/settings.json` (`mcpServers`) |
+| `opencode` | `~/.config/opencode/opencode.json` (`mcp`) |
+
+`--file PATH` picks another file (a project's `.gemini/settings.json`, say).
+`--only a,b` and `--except a,b` pick servers. Remote (http/sse) and disabled
+servers are left alone, and so are the client's own per-server settings (Gemini's
+`trust` and `timeout`, opencode's `enabled`). Gemini's `$VAR` becomes `${VAR}`. A
+server that is already in `servers.json` with the same command is just linked, so
+two clients can share one entry. Key order and everything else in the file stay
+as they were; a timestamped backup is kept next to it. Restart the client's
+sessions afterwards.
+
+### 3. Optional: import new servers automatically
+
+```bash
+mcp-lazy auto-import claude gemini            # turn on, and import now
+mcp-lazy auto-import claude --except kitsune  # never move these
+mcp-lazy auto-import                          # show the setting
+mcp-lazy auto-import off
+```
+
+While the daemon runs, it watches those clients' files. When one changes and has
+a new stdio server (`claude mcp add ...`, an edit by hand), the server is moved to
+`servers.json` and the entry pointed at mcp-lazy within about 15 seconds. The
+setting lives in `~/.config/mcp-lazy/settings.json`.
+
+Things to keep in mind:
+
+- It only works while the daemon runs, which is while some session uses
+  mcp-lazy (and 10 minutes after). It also runs when the daemon starts, so a
+  server added while nothing ran is moved when the next session starts. That
+  first session may still start the server directly; the ones after use mcp-lazy.
+- Clients rewrite their own files often (Claude Code does on every start). mcp-lazy
+  writes only if the file did not change while it worked on it, and retries
+  otherwise, so neither side loses the other's change.
+- It keeps one rolling backup, `<file>.bak-mcp-lazy-auto`, and logs every server
+  it moves in `daemon.log`.
 
 By hand, every client runs `mcp-lazy connect NAME`:
 
@@ -226,6 +268,18 @@ args = ["connect", "filesystem"]
 </details>
 
 <details>
+<summary><b>Gemini CLI</b> (<code>~/.gemini/settings.json</code>)</summary>
+
+```json
+{
+  "mcpServers": {
+    "filesystem": { "command": "mcp-lazy", "args": ["connect", "filesystem"] }
+  }
+}
+```
+</details>
+
+<details>
 <summary><b>opencode</b> (<code>opencode.json</code>)</summary>
 
 ```json
@@ -242,6 +296,7 @@ args = ["connect", "filesystem"]
 | Claude Code | tested | tested, including a server added mid-session |
 | opencode | tested | not tested yet |
 | Codex | configuration accepted; session not tested yet | not tested yet |
+| Gemini CLI | `import gemini` tested on sample settings; session not tested yet | not tested yet |
 
 ## Commands
 
@@ -254,7 +309,8 @@ args = ["connect", "filesystem"]
 | `mcp-lazy keep NAME DURATION` | keeps `NAME` running for at least `DURATION` (`90m`, `2h`, at most `4h`; `off` clears) in every open session |
 | `mcp-lazy stop NAME` | stops `NAME` now in every open session that runs it (refused while a call is in progress) |
 | `mcp-lazy warmup [--force] [NAME...]` | probes servers now so the first session after an install or update does not wait; `--force` probes even when cached |
-| `mcp-lazy import claude [--write]` | moves Claude Code's stdio servers to `connect` entries |
+| `mcp-lazy import claude\|gemini\|opencode [--write]` | moves a client's stdio servers to `connect` entries |
+| `mcp-lazy auto-import [off \| CLIENT... [--except a,b]]` | keeps doing that for servers added later, while the daemon runs |
 | `mcp-lazy daemon` | the shared daemon; started for you by the other commands |
 
 **`run`** passes the client's whole environment and working directory to the
@@ -410,9 +466,10 @@ forces a fresh probe the next time each server is listed.
 
 ## Going back
 
-`mcp-lazy import claude --write` saves the previous file as
-`~/.claude.json.bak-mcp-lazy-<date>`. To undo it, close Claude Code, copy that
-backup over `~/.claude.json`, and stop the daemon:
+`mcp-lazy import CLIENT --write` saves the previous file next to it as
+`<file>.bak-mcp-lazy-<date>` (auto-import keeps `<file>.bak-mcp-lazy-auto`). To
+undo it, turn auto-import off, close the client, copy the backup over its file,
+and stop the daemon:
 
 ```bash
 pkill -f 'mcp-lazy daemon'
@@ -426,6 +483,7 @@ rm -rf ~/.config/mcp-lazy ~/.cache/mcp-lazy   # optional: remove its files
 | `MCP_LAZY_CONFIG` | `$XDG_CONFIG_HOME/mcp-lazy/servers.json` | server definitions |
 | `MCP_LAZY_DAEMON_IDLE` | `600` | seconds the daemon stays up with no connections |
 | `MCP_LAZY_UPDATE_CHECK` | `30` | seconds between update checks per session |
+| `MCP_LAZY_AUTO_IMPORT_CHECK` | `15` | seconds between checks of the clients' files for auto-import |
 
 ## Development
 
@@ -437,7 +495,8 @@ The integration tests run the real binary against a small fake MCP server
 (`src/bin/fake_server.rs`). They cover lazy start, the shared cache, idle stop
 and restart, long calls outliving the idle timer, update notifications, `run`
 with the client's environment, secret expansion, errors from crashing or missing
-servers, `status`, `warmup`, the lifetime tool and `keep`/`stop`; and, for the hub, routing by prefix, each server
+servers, `status`, `warmup`, the lifetime tool, `keep`/`stop`, importing from
+Gemini CLI and opencode, and auto-import; and, for the hub, routing by prefix, each server
 starting on its own first call, prompt and resource prefixes, `--only`/`--except`,
 and servers added and removed while a session is open.
 

@@ -17,6 +17,7 @@
 
 use crate::cache::{valid_name, Cache, LIST_METHODS};
 use crate::hub;
+use crate::import;
 use crate::lifetime::{self, Action};
 use crate::log::log;
 use crate::paths::Paths;
@@ -745,6 +746,41 @@ fn handle(conn: UnixStream, d: Arc<Daemon>) {
     a.1 = Instant::now();
 }
 
+/// Moves new stdio servers of the clients named in settings.json to mcp-lazy,
+/// whenever their config file changes.
+fn auto_import_loop(d: &Daemon) {
+    let every = env_secs("MCP_LAZY_AUTO_IMPORT_CHECK", 15).max(Duration::from_secs(1));
+    let mut seen: BTreeMap<&'static str, Option<(i64, i64, u64)>> = BTreeMap::new();
+    let stamp = |p: &std::path::Path| {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(p).ok().map(|m| (m.mtime(), m.mtime_nsec(), m.size()))
+    };
+    loop {
+        let settings = import::load_settings(&d.paths);
+        for client in settings.auto_import {
+            let Ok(path) = client.default_path() else { continue };
+            let now = stamp(&path);
+            if now.is_none() || seen.get(client.name()) == Some(&now) {
+                continue;
+            }
+            let opts =
+                import::Options { write: true, only: None, except: settings.except.clone(), file: None, quiet: true };
+            match import::import(client, &opts) {
+                Ok(r) if !r.moved.is_empty() => log!(
+                    "auto-import: {}: moved {} to mcp-lazy (backup: {})",
+                    client.name(),
+                    r.moved.join(", "),
+                    r.backup.map(|b| b.display().to_string()).unwrap_or_default()
+                ),
+                Ok(_) => {}
+                Err(e) => log!("auto-import: {}: {e}", client.name()),
+            }
+            seen.insert(client.name(), stamp(&path));
+        }
+        thread::sleep(every);
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let paths = Paths::new()?;
     let runtime = paths.runtime_dir();
@@ -791,6 +827,11 @@ pub fn run() -> Result<(), String> {
                 std::process::exit(0);
             }
         });
+    }
+
+    {
+        let d = Arc::clone(&d);
+        thread::spawn(move || auto_import_loop(&d));
     }
 
     for conn in listener.incoming() {

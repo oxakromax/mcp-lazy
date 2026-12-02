@@ -70,6 +70,8 @@ impl World {
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env("HOME", &self.root)
+            .env("MCP_LAZY_AUTO_IMPORT_CHECK", "1")
             .env("MCP_LAZY_DAEMON_IDLE", "1")
             .env("MCP_LAZY_UPDATE_CHECK", "1")
             .stdin(Stdio::piped())
@@ -614,5 +616,88 @@ fn keep_and_stop_from_the_terminal() {
     let none = w.command_with(&["stop", "nobody"]).stdin(Stdio::null()).output().unwrap();
     assert!(!none.status.success());
     assert!(String::from_utf8_lossy(&none.stderr).contains("no open session uses"));
+    c.close();
+}
+
+// ---------------------------------------------------------------------------
+// importing from Gemini CLI and opencode, and auto-import
+
+fn read(path: &std::path::Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn import_from_gemini_and_opencode() {
+    let w = World::new("importers");
+    w.servers(json!({}));
+    let gemini = w.root.join("gemini-settings.json");
+    fs::write(
+        &gemini,
+        json!({
+            "theme": "dark",
+            "mcpServers": {
+                "local": {"command": FAKE, "args": ["--tools", "g"], "env": {"TOKEN": "$MY_TOKEN"}, "trust": true},
+                "remote": {"httpUrl": "https://example.com/mcp"}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = w.command_with(&["import", "gemini", "--write", "--file", gemini.to_str().unwrap()]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("move  local") && text.contains("skip  remote"), "{text}");
+    let g = read(&gemini);
+    assert_eq!(g["theme"], "dark");
+    assert_eq!(g["mcpServers"]["local"], json!({"command": LAZY, "args": ["connect", "local"], "trust": true}));
+    assert_eq!(g["mcpServers"]["remote"], json!({"httpUrl": "https://example.com/mcp"}));
+    let servers = read(&w.root.join("config/mcp-lazy/servers.json"));
+    assert_eq!(servers["local"]["env"]["TOKEN"], "${MY_TOKEN}", "Gemini's $VAR became ${{VAR}}");
+
+    let opencode = w.root.join("opencode.json");
+    fs::write(
+        &opencode,
+        json!({"mcp": {"oc": {"type": "local", "command": [FAKE, "--tools", "o"], "environment": {"A": "1"}, "enabled": true}}})
+            .to_string(),
+    )
+    .unwrap();
+    let out =
+        w.command_with(&["import", "opencode", "--write", "--file", opencode.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        read(&opencode)["mcp"]["oc"],
+        json!({"type": "local", "command": [LAZY, "connect", "oc"], "enabled": true})
+    );
+    let servers = read(&w.root.join("config/mcp-lazy/servers.json"));
+    assert_eq!(servers["oc"], json!({"command": FAKE, "args": ["--tools", "o"], "env": {"A": "1"}}));
+
+    // The imported entry works through mcp-lazy.
+    let mut c = w.client("oc");
+    c.init();
+    assert_eq!(c.tool_names(2), ["o"]);
+    c.close();
+}
+
+#[test]
+fn auto_import_moves_a_server_added_while_the_daemon_runs() {
+    let w = World::new("autoimport");
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    let claude = w.root.join(".claude.json");
+    fs::write(&claude, json!({"numStartups": 3, "mcpServers": {}}).to_string()).unwrap();
+    let out = w.command_with(&["auto-import", "claude"]).stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // A session keeps the daemon up; then a new server is added to Claude Code.
+    let mut c = w.client("fake");
+    c.init();
+    let mut doc = read(&claude);
+    doc["mcpServers"]["late"] = json!({"type": "stdio", "command": FAKE, "args": ["--tools", "l"], "env": {}});
+    fs::write(&claude, doc.to_string()).unwrap();
+
+    let moved = wait_until(Duration::from_secs(10), || read(&claude)["mcpServers"]["late"]["command"] == LAZY);
+    assert!(moved, "not imported: {}\n{}", read(&claude), w.log());
+    assert_eq!(read(&claude)["numStartups"], 3, "the rest of the file is untouched");
+    assert_eq!(read(&w.root.join("config/mcp-lazy/servers.json"))["late"]["args"], json!(["--tools", "l"]));
+    assert!(w.log().contains("auto-import: claude: moved late"), "{}", w.log());
+    assert!(w.root.join(".claude.json.bak-mcp-lazy-auto").exists());
     c.close();
 }
