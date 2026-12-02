@@ -315,7 +315,8 @@ fn the_hub_prefixes_prompts_and_resources() {
     c.init();
 
     let r = c.request(2, "prompts/list", json!({}));
-    let names: Vec<&str> = r["result"]["prompts"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    let names: Vec<&str> =
+        r["result"]["prompts"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["a__greet"]);
     let r = c.request(3, "resources/list", json!({}));
     assert_eq!(r["result"]["resources"][0]["uri"], "mcp-lazy://a/fake://a/doc", "{r}");
@@ -370,6 +371,144 @@ fn the_hub_announces_added_and_removed_servers() {
     assert_eq!(c.tool_names(6), ["b__two"]);
     let r = c.request(7, "tools/call", json!({"name": "a__one", "arguments": {}}));
     assert!(r.get("error").is_some(), "{r}");
-    assert!(wait_until(Duration::from_secs(5), || w.log().contains("a: stopping the real server (no longer offered)")), "{}", w.log());
+    assert!(
+        wait_until(Duration::from_secs(5), || w.log().contains("a: stopping the real server (no longer offered)")),
+        "{}",
+        w.log()
+    );
+    c.close();
+}
+
+// ---------------------------------------------------------------------------
+// run, secrets, errors, status, warmup
+
+fn init_params() -> Value {
+    json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+}
+
+#[test]
+fn run_wraps_a_command_without_servers_json_and_passes_the_client_env() {
+    let w = World::new("run");
+    w.servers(json!({}));
+    // The marker path is only in the client's environment: if the server
+    // writes it, the client's env reached the real server.
+    let mut cmd = w.command_with(&["run", "--", FAKE, "--tools", "alpha"]);
+    cmd.env("FAKE_MCP_MARKER", &w.marker);
+    let mut c = w.spawn(cmd);
+    c.init();
+    assert_eq!(c.tool_names(2), ["alpha"]);
+    assert_eq!(w.starts(), 1, "only the probe ran");
+    let r = c.request(3, "tools/call", json!({"name": "alpha", "arguments": {}}));
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("tool=alpha"), "{r}");
+    assert_eq!(w.starts(), 2);
+    c.close();
+
+    // A second session reuses the cache although its environment differs.
+    let mut cmd = w.command_with(&["run", "--", FAKE, "--tools", "alpha"]);
+    cmd.env("FAKE_MCP_MARKER", &w.marker).env("SOMETHING_ELSE", "1");
+    let mut c = w.spawn(cmd);
+    c.init();
+    assert_eq!(c.tool_names(2), ["alpha"]);
+    assert_eq!(w.starts(), 2, "served from the cache");
+    c.close();
+}
+
+#[test]
+fn secrets_expand_from_env_and_files() {
+    let w = World::new("secrets");
+    let secret = w.root.join("marker-path");
+    fs::write(&secret, format!("{}\n", w.marker.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    w.servers(json!({
+        "fake": {
+            "command": FAKE,
+            "args": ["--tools", "${FAKE_TOOLS}"],
+            "env": {"FAKE_MCP_MARKER": format!("{{file:{}}}", secret.display())}
+        },
+        "broken": {"command": FAKE, "args": ["--tools", "${NOT_SET_ANYWHERE}"]}
+    }));
+    // The daemon inherits the environment of the client that starts it.
+    let mut cmd = w.command("fake");
+    cmd.env("FAKE_TOOLS", "from_env");
+    let mut c = w.spawn(cmd);
+    c.init();
+    assert_eq!(c.tool_names(2), ["from_env"]);
+    assert_eq!(w.starts(), 1, "the marker path came from the file");
+
+    let mut b = w.client("broken");
+    let r = b.request(1, "initialize", init_params());
+    let msg = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("NOT_SET_ANYWHERE is not set"), "{r}");
+    assert!(msg.contains("Hint:"), "{r}");
+    c.close();
+    b.close();
+}
+
+#[test]
+fn a_crashing_server_reports_its_stderr_and_a_hint() {
+    let w = World::new("crash");
+    w.servers(json!({
+        "crashy": {"command": FAKE, "args": ["--crash", "ModuleNotFoundError: No module named 'flux'"]},
+        "missing": {"command": "/nonexistent/mcp-server"}
+    }));
+    let mut c = w.client("crashy");
+    let r = c.request(1, "initialize", init_params());
+    let msg = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("No module named 'flux'"), "{r}");
+    assert!(msg.contains("dependencies"), "{r}");
+    c.close();
+
+    let mut m = w.client("missing");
+    let r = m.request(1, "initialize", init_params());
+    let msg = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("/nonexistent/mcp-server"), "{r}");
+    assert!(msg.contains("not found"), "{r}");
+    m.close();
+    assert!(w.log().contains("[crashy] ModuleNotFoundError"), "{}", w.log());
+}
+
+#[test]
+fn status_lists_sessions_and_running_servers() {
+    let w = World::new("status");
+    w.servers(json!({"one": w.named("one", "a", false), "two": w.named("two", "b", false)}));
+    let mut one = w.client("one");
+    one.init();
+    let mut two = w.client("two");
+    two.init();
+    one.request(2, "tools/call", json!({"name": "a", "arguments": {}}));
+
+    let out = w.command_with(&["status", "--json"]).stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sessions = v["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2, "{v}");
+    let by = |n: &str| sessions.iter().find(|s| s["name"] == n).unwrap().clone();
+    assert_eq!(by("one")["state"], "running");
+    assert!(by("one")["pid"].as_u64().unwrap() > 0);
+    assert_eq!(by("two")["state"], "sleeping");
+
+    let table = w.command_with(&["status"]).stdin(Stdio::null()).output().unwrap();
+    let text = String::from_utf8_lossy(&table.stdout);
+    assert!(text.contains("1 of 2 servers running"), "{text}");
+    one.close();
+    two.close();
+}
+
+#[test]
+fn warmup_fills_the_cache_before_any_client() {
+    let w = World::new("warmup");
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    let out = w.command_with(&["warmup"]).stdin(Stdio::null()).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("fake: 2 tools") && text.contains("probed"), "{text}");
+    assert_eq!(w.starts(), 1);
+    let again = w.command_with(&["warmup"]).stdin(Stdio::null()).output().unwrap();
+    assert!(String::from_utf8_lossy(&again.stdout).contains("already cached"));
+
+    let mut c = w.client("fake");
+    c.init();
+    assert_eq!(c.tool_names(2), ["echo", "sleep"]);
+    assert_eq!(w.starts(), 1, "the client was served from the warmed cache");
     c.close();
 }

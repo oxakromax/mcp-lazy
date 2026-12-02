@@ -202,7 +202,14 @@ impl Backend {
         Backend {
             name,
             prefix,
-            st: Mutex::new(BState { spec, cached: None, live: None, starting: false, queue: Vec::new(), removed: false }),
+            st: Mutex::new(BState {
+                spec,
+                cached: None,
+                live: None,
+                starting: false,
+                queue: Vec::new(),
+                removed: false,
+            }),
             generation: AtomicU64::new(0),
             internal: Mutex::new(HashMap::new()),
         }
@@ -248,7 +255,10 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<UnixStream>, writ
         let h = Arc::clone(&hub);
         thread::spawn(move || h.watch());
     }
+    let weak = Arc::downgrade(&hub);
+    let reg = hub.d.register(Box::new(move || weak.upgrade().map(|h| h.status()).unwrap_or(Value::Null)));
     hub.run(reader);
+    hub.d.unregister(reg);
     hub.closed.store(true, Ordering::SeqCst);
     let _ = lock(&hub.writer).shutdown(Shutdown::Both);
     let all: Vec<Arc<Backend>> = lock(&hub.backends).values().cloned().collect();
@@ -261,6 +271,25 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<UnixStream>, writ
 }
 
 impl Hub {
+    fn status(&self) -> Value {
+        let backends: Vec<Arc<Backend>> = lock(&self.backends).values().cloned().collect();
+        let servers: Vec<Value> = backends
+            .iter()
+            .map(|b| {
+                let st = lock(&b.st);
+                let mut v = match &st.live {
+                    Some(l) => crate::daemon::server_status(l.server.pid(), l.last, l.in_flight.len()),
+                    None if st.starting => json!({"state": "starting"}),
+                    None => json!({"state": "sleeping"}),
+                };
+                v["name"] = json!(b.name);
+                v["idle_timeout_secs"] = json!(st.spec.idle_timeout.map(|d| d.as_secs()));
+                v
+            })
+            .collect();
+        json!({"kind": "hub", "name": "hub", "selection": self.sel.to_json(), "servers": servers})
+    }
+
     fn send(&self, v: &Value) {
         let mut w = lock(&self.writer);
         if w.write_all(&encode(v)).and_then(|_| w.flush()).is_err() {
@@ -359,15 +388,7 @@ impl Hub {
     fn start(self: Arc<Self>, b: Arc<Backend>) {
         let params = lock(&self.init_params).clone().unwrap_or_else(|| json!({}));
         let spec = lock(&b.st).spec.clone();
-        let started = server::spawn(&spec).map_err(|e| format!("cannot start `{}`: {e}", spec.command)).and_then(
-            |(mut srv, mut out)| match server::handshake(&mut srv, &mut out, &params) {
-                Ok(init) => Ok((srv, out, init)),
-                Err(e) => {
-                    srv.finish();
-                    Err(e)
-                }
-            },
-        );
+        let started = server::start(&b.name, &spec, &params);
         match started {
             Ok((srv, out, init)) => {
                 let generation = b.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -375,7 +396,8 @@ impl Hub {
                 let level = lock(&self.log_level).clone();
                 if let (Some(level), Some(_)) = (level, init.pointer("/capabilities/logging")) {
                     let id = self.new_id(INTERNAL);
-                    let msg = json!({"jsonrpc": "2.0", "id": id, "method": "logging/setLevel", "params": {"level": level}});
+                    let msg =
+                        json!({"jsonrpc": "2.0", "id": id, "method": "logging/setLevel", "params": {"level": level}});
                     let _ = live.server.send(&msg);
                 }
                 let mut st = lock(&b.st);
@@ -452,10 +474,8 @@ impl Hub {
                         "notifications/cancelled" => {
                             if let Some(r) = m.pointer_mut("/params/requestId") {
                                 let mut fw = lock(&self.forwarded);
-                                let hub_key = fw
-                                    .iter()
-                                    .find(|(_, (n, orig))| *n == b.name && orig == r)
-                                    .map(|(k, _)| k.clone());
+                                let hub_key =
+                                    fw.iter().find(|(_, (n, orig))| *n == b.name && orig == r).map(|(k, _)| k.clone());
                                 if let Some(k) = hub_key {
                                     fw.remove(&k);
                                     if let Ok(v) = serde_json::from_str(&k) {
@@ -477,17 +497,20 @@ impl Hub {
                 let l = st.live.take().expect("checked above");
                 drop(st);
                 lock(&b.internal).clear();
+                let why = l.server.explain("the MCP server exited before answering");
+                let ids = l.in_flight.clone();
                 l.server.finish();
                 log!("hub: {}: the real server exited", b.name);
-                l.in_flight
+                (ids, why)
             } else {
-                HashSet::new()
+                (HashSet::new(), String::new())
             }
         };
+        let (orphans, why) = orphans;
         for key in orphans {
             lock(&self.calls).remove(&key);
             if let Ok(id) = serde_json::from_str::<Value>(&key) {
-                self.reply_error(&id, -32603, "the MCP server exited before answering");
+                self.reply_error(&id, -32603, &format!("mcp-lazy: {}: {why}", b.name));
             }
         }
     }
@@ -643,9 +666,9 @@ impl Hub {
         let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
         let mut changed = Vec::new();
         for (method, _, _) in LIST_METHODS {
-            let differs = names.iter().any(|n| {
-                before.get(*n).and_then(|l| l.get(method)) != after.get(*n).and_then(|l| l.get(method))
-            });
+            let differs = names
+                .iter()
+                .any(|n| before.get(*n).and_then(|l| l.get(method)) != after.get(*n).and_then(|l| l.get(method)));
             let note = match method {
                 "tools/list" => "notifications/tools/list_changed",
                 "prompts/list" => "notifications/prompts/list_changed",
@@ -684,7 +707,8 @@ impl Hub {
                     caps[cap] = json!({});
                 }
             }
-            if let Some(text) = init.get("instructions").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty())
+            if let Some(text) =
+                init.get("instructions").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty())
             {
                 instructions.push_str(&format!("\n\n## {}\n\n{text}", b.prefix));
             }
@@ -725,7 +749,11 @@ impl Hub {
                     if removed {
                         log!("hub: {}: stopping the real server (no longer offered)", b.name);
                     } else {
-                        log!("hub: {}: stopping the real server after {}s idle", b.name, idle.unwrap_or_default().as_secs());
+                        log!(
+                            "hub: {}: stopping the real server after {}s idle",
+                            b.name,
+                            idle.unwrap_or_default().as_secs()
+                        );
                     }
                     l.server.finish();
                 }

@@ -3,7 +3,10 @@
 //! Joins the client's stdin/stdout to the daemon's socket and names the server
 //! it wants. Starts the daemon when it is not running. Uses a couple of MB.
 
+use crate::daemon::RUN_HEADER;
 use crate::paths::Paths;
+use serde_json::json;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -64,9 +67,7 @@ pub fn run_with(header: &str, label: &str) -> Result<(), String> {
     let paths = Paths::new()?;
     let sock = connect(&paths)?;
     let mut to_daemon = sock.try_clone().map_err(|e| e.to_string())?;
-    to_daemon
-        .write_all(header.as_bytes())
-        .map_err(|e| format!("the daemon closed the connection: {e}"))?;
+    to_daemon.write_all(header.as_bytes()).map_err(|e| format!("the daemon closed the connection: {e}"))?;
 
     // client -> daemon; end of stdin becomes a write shutdown.
     thread::spawn(move || {
@@ -105,4 +106,42 @@ pub fn run_with(header: &str, label: &str) -> Result<(), String> {
         return Err(format!("the daemon closed the connection for {label:?}; see {}", paths.log.display()));
     }
     Ok(())
+}
+
+/// `mcp-lazy run [--idle-timeout SECS] [--] COMMAND [ARGS...]`: lazy-start a
+/// server given right in the client's config, without servers.json. The
+/// server starts with this process's environment and working directory.
+pub fn run_adhoc(args: &[String]) -> Result<(), String> {
+    let mut idle: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                i += 1;
+                break;
+            }
+            "--idle-timeout" => {
+                let v = args.get(i + 1).ok_or("--idle-timeout needs a number of seconds")?;
+                idle = Some(v.parse().map_err(|_| format!("--idle-timeout: {v:?} is not a number of seconds"))?);
+                i += 2;
+            }
+            a if a.starts_with("--") => return Err(format!("unknown option {a} (put the server's command after --)")),
+            _ => break,
+        }
+    }
+    let rest = &args[i..];
+    let (command, cmd_args) =
+        rest.split_first().ok_or("usage: mcp-lazy run [--idle-timeout SECS] [--] COMMAND [ARGS...]")?;
+    let env: BTreeMap<String, String> =
+        env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
+    let mut req = json!({
+        "command": command,
+        "args": cmd_args,
+        "cwd": env::current_dir().ok().map(|d| d.to_string_lossy().into_owned()),
+        "env": env,
+    });
+    if let Some(s) = idle {
+        req["idle_timeout"] = json!(s);
+    }
+    run_with(&format!("{RUN_HEADER}{req}\n"), command)
 }
