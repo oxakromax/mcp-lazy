@@ -95,6 +95,8 @@ fn read_secret_file(path: &str) -> Result<String, String> {
     if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
         log!("warning: {full} can be read by other users; `chmod 600` it");
     }
+    #[cfg(not(unix))]
+    let _ = meta;
     let text = fs::read_to_string(&full).map_err(|e| format!("{{file:{path}}}: {e}"))?;
     Ok(text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(&text).to_string())
 }
