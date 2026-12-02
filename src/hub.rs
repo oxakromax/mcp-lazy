@@ -17,20 +17,20 @@
 //!   removed or updated server is announced with `notifications/*/list_changed`.
 //!   A removed server that is in the middle of a call finishes it first.
 
-use crate::cache::{valid_name, LIST_METHODS};
+use crate::cache::{LIST_METHODS, valid_name};
 use crate::connect;
-use crate::daemon::{id_key, load_all, lock, Control, Daemon};
+use crate::daemon::{Control, Daemon, id_key, load_all, lock};
 use crate::lifetime::{self, Action};
 use crate::log::log;
-use crate::server::{self, encode, Server, Spec};
+use crate::server::{self, Server, Spec, encode};
 use crate::transport::Stream;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -120,10 +120,10 @@ fn unwrap_uri(uri: &str) -> Option<(&str, &str)> {
 }
 
 fn wrap_in_place(prefix: &str, v: Option<&mut Value>) {
-    if let Some(v) = v {
-        if let Some(s) = v.as_str() {
-            *v = Value::String(wrap_uri(prefix, s));
-        }
+    if let Some(v) = v
+        && let Some(s) = v.as_str()
+    {
+        *v = Value::String(wrap_uri(prefix, s));
     }
 }
 
@@ -829,11 +829,7 @@ or to stop it when you are done (stop).",
                     let stop = st.live.as_ref().is_some_and(|l| {
                         l.in_flight.is_empty() && (removed || (!kept && idle.is_some_and(|t| l.last.elapsed() >= t)))
                     });
-                    if stop {
-                        st.live.take().map(|l| (l, removed, idle))
-                    } else {
-                        None
-                    }
+                    if stop { st.live.take().map(|l| (l, removed, idle)) } else { None }
                 };
                 if let Some((l, removed, idle)) = stopped {
                     if removed {

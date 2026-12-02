@@ -12,7 +12,7 @@
 use crate::cache::valid_name;
 use crate::log::now_utc;
 use crate::paths::Paths;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

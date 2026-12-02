@@ -15,15 +15,15 @@
 //! real server is not running, the client gets `notifications/*/list_changed`.
 //! A running server is never interrupted; the new version starts after it idles out.
 
-use crate::cache::{valid_name, Cache, LIST_METHODS};
+use crate::cache::{Cache, LIST_METHODS, valid_name};
 use crate::hub;
 use crate::import;
 use crate::lifetime::{self, Action};
 use crate::log::log;
 use crate::paths::Paths;
-use crate::server::{self, encode, Server, Spec};
+use crate::server::{self, Server, Spec, encode};
 use crate::transport::{self, Listener, Pending, Stream};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -233,11 +233,7 @@ impl Session {
         if stop {
             let taken = {
                 let mut live = lock(&self.live);
-                if live.as_ref().is_some_and(|l| l.in_flight.is_empty()) {
-                    live.take()
-                } else {
-                    None
-                }
+                if live.as_ref().is_some_and(|l| l.in_flight.is_empty()) { live.take() } else { None }
             };
             match taken {
                 Some(l) => {
@@ -512,10 +508,10 @@ impl Session {
             if msg.as_ref().is_some_and(|m| self.lifetime_call(m)) {
                 continue;
             }
-            if let Some(m) = msg.as_ref().filter(|m| m["method"] == "tools/list" && self.lifetime_tool()) {
-                if let Some(id) = m.get("id") {
-                    lock(&self.list_ids).insert(id_key(id));
-                }
+            if let Some(m) = msg.as_ref().filter(|m| m["method"] == "tools/list" && self.lifetime_tool())
+                && let Some(id) = m.get("id")
+            {
+                lock(&self.list_ids).insert(id_key(id));
             }
             if self.forward(&raw, msg.as_ref()) {
                 continue;
@@ -630,14 +626,13 @@ fn reject(mut reader: BufReader<Stream>, mut writer: Stream, name: &str, why: &s
     log!("{name}: {why}");
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line).map(|n| n > 0).unwrap_or(false) {
-        if let Ok(m) = serde_json::from_slice::<Value>(&line) {
-            if let (Some(id), Some(_)) = (m.get("id"), m.get("method")) {
-                let msg = format!("mcp-lazy: {name}: {}", server::explain(why, &[]));
-                let _ = writer.write_all(&encode(
-                    &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": msg}}),
-                ));
-                break;
-            }
+        if let Ok(m) = serde_json::from_slice::<Value>(&line)
+            && let (Some(id), Some(_)) = (m.get("id"), m.get("method"))
+        {
+            let msg = format!("mcp-lazy: {name}: {}", server::explain(why, &[]));
+            let _ = writer
+                .write_all(&encode(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": msg}})));
+            break;
         }
         line.clear();
     }
@@ -833,16 +828,18 @@ pub fn run() -> Result<(), String> {
 
     {
         let d = Arc::clone(&d);
-        thread::spawn(move || loop {
-            thread::sleep(idle.min(Duration::from_secs(30)).max(Duration::from_millis(200)));
-            let a = lock(&d.active);
-            if a.0 == 0 && a.1.elapsed() >= idle {
-                // Once retired, the endpoint may already be a newer daemon's.
-                if !RETIRING.load(Ordering::SeqCst) {
-                    transport::remove_endpoint(&d.paths);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(idle.min(Duration::from_secs(30)).max(Duration::from_millis(200)));
+                let a = lock(&d.active);
+                if a.0 == 0 && a.1.elapsed() >= idle {
+                    // Once retired, the endpoint may already be a newer daemon's.
+                    if !RETIRING.load(Ordering::SeqCst) {
+                        transport::remove_endpoint(&d.paths);
+                    }
+                    log!("no connections for {}s, exiting", idle.as_secs());
+                    std::process::exit(0);
                 }
-                log!("no connections for {}s, exiting", idle.as_secs());
-                std::process::exit(0);
             }
         });
     }

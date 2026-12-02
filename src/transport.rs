@@ -31,11 +31,7 @@ fn use_tcp() -> bool {
 
 /// The file a client looks at to find the daemon.
 pub fn endpoint(paths: &Paths) -> PathBuf {
-    if use_tcp() {
-        paths.socket.with_extension("endpoint")
-    } else {
-        paths.socket.clone()
-    }
+    if use_tcp() { paths.socket.with_extension("endpoint") } else { paths.socket.clone() }
 }
 
 /// Remove the endpoint so no new client tries this daemon.

@@ -2,7 +2,7 @@
 
 use crate::log::log;
 use crate::proc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -325,7 +325,9 @@ pub fn hint(what: &str, stderr: &[String]) -> Option<&'static str> {
         "cannot find the file",
         "is not recognized as an internal or external command",
     ]) {
-        Some("the command or a file it needs was not found: use an absolute path in servers.json (the daemon's PATH may differ from your shell's)")
+        Some(
+            "the command or a file it needs was not found: use an absolute path in servers.json (the daemon's PATH may differ from your shell's)",
+        )
     } else if has(&["permission denied", "eacces", "os error 13", "access is denied", "os error 5"]) {
         Some("permission denied: check that the command is executable (chmod +x) and the files it uses are readable")
     } else if has(&["unauthorized", "authentication", "invalid token", "invalid api key", "forbidden"]) {
@@ -365,10 +367,11 @@ pub fn read_response(out: &mut BufReader<ChildStdout>, id: &str) -> Result<Value
             Ok(_) => {}
             Err(e) => return Err(format!("reading from the server: {e}")),
         }
-        if let Ok(m) = serde_json::from_slice::<Value>(&line) {
-            if m.get("id") == Some(&want) && (m.get("result").is_some() || m.get("error").is_some()) {
-                return Ok(m);
-            }
+        if let Ok(m) = serde_json::from_slice::<Value>(&line)
+            && m.get("id") == Some(&want)
+            && (m.get("result").is_some() || m.get("error").is_some())
+        {
+            return Ok(m);
         }
     }
 }
@@ -457,12 +460,14 @@ mod tests {
 
     #[test]
     fn hints() {
-        assert!(hint("cannot start `nope`: No such file or directory (os error 2)", &[])
-            .unwrap()
-            .contains("not found"));
-        assert!(hint("the server closed its output", &["ModuleNotFoundError: No module named 'x'".into()])
-            .unwrap()
-            .contains("dependencies"));
+        assert!(
+            hint("cannot start `nope`: No such file or directory (os error 2)", &[]).unwrap().contains("not found")
+        );
+        assert!(
+            hint("the server closed its output", &["ModuleNotFoundError: No module named 'x'".into()])
+                .unwrap()
+                .contains("dependencies")
+        );
         assert!(hint("x", &["Error: API_KEY environment variable is required".into()]).unwrap().contains("setting"));
         assert_eq!(hint("something odd", &[]), None);
         let windows = "cannot start `/nonexistent/x`: The system cannot find the path specified. (os error 3)";

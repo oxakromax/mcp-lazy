@@ -9,7 +9,7 @@
 //!
 //! `mcp-lazy keep NAME DURATION` and `mcp-lazy stop NAME` do the same from a terminal.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 pub const TOOL: &str = "mcp_lazy_lifetime";
@@ -123,7 +123,12 @@ pub fn apply(name: &str, st: &mut State, action: &Action) -> Result<(String, boo
                 return Err(format!("{name} has {} call(s) in progress; stop it after they finish", st.in_flight));
             }
             st.keep_until = None;
-            Ok((format!("{name} stopped. Anything it held in memory and had not saved is gone; the next call starts it again."), true))
+            Ok((
+                format!(
+                    "{name} stopped. Anything it held in memory and had not saved is gone; the next call starts it again."
+                ),
+                true,
+            ))
         }
     }
 }

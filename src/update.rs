@@ -17,7 +17,7 @@ use crate::log::now_utc;
 use crate::paths::Paths;
 use crate::{daemon, sha256, transport};
 use minisign_verify::{PublicKey, Signature};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::env;
 use std::fs;
@@ -221,11 +221,7 @@ fn verify_sums(sums: &[u8], sig: &[u8], tag: &str) -> Result<(), String> {
 /// The executable to replace: the real file, not a symlink to it.
 fn installed_exe() -> Result<PathBuf, String> {
     let exe = env::current_exe().map_err(|e| format!("cannot find my own executable: {e}"))?;
-    if cfg!(windows) {
-        Ok(exe)
-    } else {
-        fs::canonicalize(&exe).map_err(|e| format!("{}: {e}", exe.display()))
-    }
+    if cfg!(windows) { Ok(exe) } else { fs::canonicalize(&exe).map_err(|e| format!("{}: {e}", exe.display())) }
 }
 
 fn file_name(p: &Path) -> String {

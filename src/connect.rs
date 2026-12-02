@@ -46,7 +46,7 @@ fn connect(paths: &Paths) -> Result<Stream, String> {
         match transport::connect(paths) {
             Ok(s) => return Ok(s),
             Err(e) if Instant::now() >= deadline => {
-                return Err(format!("cannot reach the daemon at {}: {e}", transport::endpoint(paths).display()))
+                return Err(format!("cannot reach the daemon at {}: {e}", transport::endpoint(paths).display()));
             }
             // A daemon that was retiring may have held the lock when ours
             // started; extra daemons exit at once, so just try again.

@@ -3,7 +3,7 @@
 //! `cargo test --features test-support`.
 #![cfg(feature = "test-support")]
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::Read;
 use std::io::{BufRead, BufReader, Write};
@@ -140,10 +140,10 @@ impl World {
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    if tx.send(v).is_err() {
-                        break;
-                    }
+                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && tx.send(v).is_err()
+                {
+                    break;
                 }
             }
         });
@@ -423,11 +423,7 @@ fn asset() -> String {
 
 fn file_url(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
-    if s.starts_with('/') {
-        format!("file://{s}")
-    } else {
-        format!("file:///{s}")
-    }
+    if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
 }
 
 fn b64(data: &[u8]) -> String {

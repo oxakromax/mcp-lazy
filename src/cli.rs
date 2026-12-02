@@ -1,11 +1,11 @@
 //! `mcp-lazy status` and `mcp-lazy warmup`.
 
 use crate::cache::{self, Cache};
-use crate::daemon::{load_all, CONTROL_HEADER, STATUS_HEADER};
+use crate::daemon::{CONTROL_HEADER, STATUS_HEADER, load_all};
 use crate::paths::Paths;
 use crate::server::Spec;
 use crate::transport;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
 use std::time::Instant;
@@ -130,7 +130,7 @@ pub fn warmup(args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "--force" => force = true,
             a if a.starts_with("--") => {
-                return Err(format!("unknown option {a}; usage: mcp-lazy warmup [--force] [NAME...]"))
+                return Err(format!("unknown option {a}; usage: mcp-lazy warmup [--force] [NAME...]"));
             }
             a => names.push(a.to_string()),
         }
