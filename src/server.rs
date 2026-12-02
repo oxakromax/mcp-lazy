@@ -26,7 +26,7 @@ pub struct Spec {
     /// The whole environment to start from instead of the daemon's own
     /// (`mcp-lazy run` passes the client's). Not part of the cache key.
     pub base_env: Option<BTreeMap<String, String>>,
-    /// Offer the `mcp_lazy_lifetime` tool for this server.
+    /// Offer the `mcp_lazy_lifetime` tool for this server (the default).
     pub lifetime_tool: bool,
 }
 
@@ -162,7 +162,7 @@ impl Spec {
             },
         };
         let lifetime_tool = match obj.get("lifetime_tool") {
-            None | Some(Value::Null) => false,
+            None | Some(Value::Null) => true,
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err("`lifetime_tool` must be true or false".into()),
         };

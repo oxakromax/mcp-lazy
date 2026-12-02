@@ -203,7 +203,12 @@ impl Client {
         r
     }
 
+    /// The server's own tools: without `mcp_lazy_lifetime`, which mcp-lazy adds by default.
     fn tool_names(&mut self, id: u64) -> Vec<String> {
+        self.all_tool_names(id).into_iter().filter(|t| t != "mcp_lazy_lifetime").collect()
+    }
+
+    fn all_tool_names(&mut self, id: u64) -> Vec<String> {
         let r = self.request(id, "tools/list", json!({}));
         r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
     }
@@ -851,19 +856,18 @@ fn call_lifetime(c: &mut Client, id: u64, args: Value) -> (String, bool) {
 #[test]
 fn the_lifetime_tool_extends_and_stops_a_server() {
     let w = World::new("lifetime");
-    w.servers(json!({
-        "fake": w.fake(json!({"idle_timeout": 1, "lifetime_tool": true})),
-        "plain": w.named("plain", "x", false)
-    }));
+    let mut plain = w.named("plain", "x", false);
+    plain["lifetime_tool"] = json!(false);
+    w.servers(json!({"fake": w.fake(json!({"idle_timeout": 1})), "plain": plain}));
     let mut c = w.client("fake");
     let init = c.init();
     assert!(init["result"]["instructions"].as_str().unwrap().contains("mcp_lazy_lifetime"), "{init}");
-    assert_eq!(c.tool_names(2), ["echo", "sleep", "mcp_lazy_lifetime"]);
+    assert_eq!(c.all_tool_names(2), ["echo", "sleep", "mcp_lazy_lifetime"], "on by default");
 
     c.request(3, "tools/call", json!({"name": "echo", "arguments": {}}));
     assert_eq!(w.starts(), 2);
     // While live, the real server's own tools/list also gets the tool.
-    assert_eq!(c.tool_names(4), ["echo", "sleep", "mcp_lazy_lifetime"]);
+    assert_eq!(c.all_tool_names(4), ["echo", "sleep", "mcp_lazy_lifetime"]);
 
     let (text, err) = call_lifetime(&mut c, 5, json!({"action": "extend", "minutes": 1}));
     assert!(!err && text.contains("kept up"), "{text}");
@@ -883,10 +887,11 @@ fn the_lifetime_tool_extends_and_stops_a_server() {
     let (text, err) = call_lifetime(&mut c, 10, json!({"action": "extend", "minutes": 9999}));
     assert!(err && text.contains("between 1 and 240"), "{text}");
 
-    // Off by default.
+    // `"lifetime_tool": false` turns it off.
     let mut p = w.client("plain");
-    p.init();
-    assert_eq!(p.tool_names(2), ["x"]);
+    let init = p.init();
+    assert!(!init["result"]["instructions"].as_str().unwrap_or("").contains("mcp_lazy_lifetime"), "{init}");
+    assert_eq!(p.all_tool_names(2), ["x"]);
     c.close();
     p.close();
 }
@@ -894,9 +899,9 @@ fn the_lifetime_tool_extends_and_stops_a_server() {
 #[test]
 fn the_hub_offers_one_lifetime_tool_for_the_servers_that_enable_it() {
     let w = World::new("hublife");
-    let mut one = w.named("one", "a", false);
-    one["lifetime_tool"] = json!(true);
-    w.servers(json!({"one": one, "two": w.named("two", "b", false)}));
+    let mut two = w.named("two", "b", false);
+    two["lifetime_tool"] = json!(false);
+    w.servers(json!({"one": w.named("one", "a", false), "two": two}));
     let mut h = w.hub(&[]);
     let init = h.init();
     assert!(
@@ -921,19 +926,19 @@ fn turning_the_lifetime_tool_on_and_off_is_announced() {
     w.servers(json!({"fake": w.fake(json!({"lifetime_tool": false}))}));
     let mut c = w.client("fake");
     c.init();
-    assert_eq!(c.tool_names(2), ["echo", "sleep"]);
+    assert_eq!(c.all_tool_names(2), ["echo", "sleep"]);
 
     c.notes.clear();
     w.servers(json!({"fake": w.fake(json!({"lifetime_tool": true}))}));
     assert!(c.wait_note("notifications/tools/list_changed", Duration::from_secs(10)), "{}", w.log());
-    assert_eq!(c.tool_names(3), ["echo", "sleep", "mcp_lazy_lifetime"]);
+    assert_eq!(c.all_tool_names(3), ["echo", "sleep", "mcp_lazy_lifetime"]);
     let (text, err) = call_lifetime(&mut c, 4, json!({"action": "status"}));
     assert!(!err && text.contains("not running"), "{text}");
 
     c.notes.clear();
     w.servers(json!({"fake": w.fake(json!({"lifetime_tool": false}))}));
     assert!(c.wait_note("notifications/tools/list_changed", Duration::from_secs(10)), "{}", w.log());
-    assert_eq!(c.tool_names(5), ["echo", "sleep"]);
+    assert_eq!(c.all_tool_names(5), ["echo", "sleep"]);
     c.close();
 }
 
