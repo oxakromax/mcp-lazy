@@ -372,6 +372,7 @@ fn import_once(client: Client, opts: &Options, path: &Path) -> Result<Option<Rep
         return Ok(Some(Report { moved: Vec::new(), backup: None }));
     };
 
+    say(format!("{} ({}):", client.label(), path.display()));
     let mut moved = Vec::new();
     for (name, entry) in entries.iter_mut() {
         if opts.only.as_ref().is_some_and(|o| !o.contains(name)) || opts.except.contains(name) {
@@ -418,7 +419,7 @@ fn import_once(client: Client, opts: &Options, path: &Path) -> Result<Option<Rep
         return Ok(Some(Report { moved, backup: None }));
     }
     if !opts.write {
-        say(format!("\nDry run: run again with --write to apply ({} servers).", moved.len()));
+        say(format!("\nDry run: run again with --write to apply ({}).", servers_word(moved.len())));
         return Ok(Some(Report { moved, backup: None }));
     }
     // The client may have rewritten its file while we worked: then start over.
@@ -437,13 +438,17 @@ fn import_once(client: Client, opts: &Options, path: &Path) -> Result<Option<Rep
     }
     write_json(path, &doc)?;
     say(format!(
-        "\nMoved {} servers to {}.\nBackup of the old file: {}\nRestart your {} sessions to use them.",
-        moved.len(),
+        "\nMoved {} to {}.\nBackup of the old file: {}\nRestart your {} sessions to use them.",
+        servers_word(moved.len()),
         paths.config.display(),
         backup.display(),
         client.label()
     ));
     Ok(Some(Report { moved, backup: Some(backup) }))
+}
+
+fn servers_word(n: usize) -> String {
+    if n == 1 { "1 server".into() } else { format!("{n} servers") }
 }
 
 fn list(arg: Option<&String>) -> Option<Vec<String>> {
@@ -544,12 +549,12 @@ pub fn auto_import_cmd(args: &[String]) -> Result<(), String> {
     let except = load_settings(&paths).except;
     for c in clients {
         let opts = Options { write: true, only: None, except: except.clone(), file: None, quiet: false };
-        println!("{}:", c.label());
         match import(c, &opts) {
             Ok(_) => {}
-            Err(e) if e.ends_with("not found") => println!("  (no config file yet; it will be watched)"),
-            Err(e) => println!("  {e}"),
+            Err(e) if e.ends_with("not found") => println!("{}: no config file yet; it will be watched", c.label()),
+            Err(e) => println!("{}: {e}", c.label()),
         }
+        println!();
     }
     Ok(())
 }
