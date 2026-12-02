@@ -97,8 +97,8 @@ impl Write for Stream {
 
 /// Connect to a running daemon. Fails (without starting one) when none is listening.
 pub fn connect(paths: &Paths) -> io::Result<Stream> {
+    #[cfg(unix)]
     if !use_tcp() {
-        #[cfg(unix)]
         return UnixStream::connect(&paths.socket).map(Stream::Unix);
     }
     let text = fs::read_to_string(endpoint(paths))?;
@@ -126,9 +126,11 @@ pub struct Listener {
 
 /// An accepted connection that has not shown its token yet (TCP). `open` checks
 /// it on the connection's own thread, so a silent client cannot stall `accept`.
-pub struct Pending {
-    stream: Stream,
-    token: Option<Arc<String>>,
+pub enum Pending {
+    /// Nothing to check (Unix socket).
+    #[cfg(unix)]
+    Ready(Stream),
+    Tcp(TcpStream, Arc<String>),
 }
 
 fn random_token() -> io::Result<String> {
@@ -166,14 +168,12 @@ impl Listener {
     pub fn bind(paths: &Paths) -> Result<Listener, String> {
         let at = endpoint(paths);
         let _ = fs::remove_file(&at);
+        #[cfg(unix)]
         if !use_tcp() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let l = UnixListener::bind(&at).map_err(|e| format!("{}: {e}", at.display()))?;
-                let _ = fs::set_permissions(&at, fs::Permissions::from_mode(0o600));
-                return Ok(Listener { inner: Inner::Unix(l) });
-            }
+            use std::os::unix::fs::PermissionsExt;
+            let l = UnixListener::bind(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+            let _ = fs::set_permissions(&at, fs::Permissions::from_mode(0o600));
+            return Ok(Listener { inner: Inner::Unix(l) });
         }
         let l = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("127.0.0.1: {e}"))?;
         let port = l.local_addr().map_err(|e| e.to_string())?.port();
@@ -197,11 +197,11 @@ impl Listener {
     pub fn accept(&self) -> io::Result<Pending> {
         match &self.inner {
             #[cfg(unix)]
-            Inner::Unix(l) => l.accept().map(|(s, _)| Pending { stream: Stream::Unix(s), token: None }),
+            Inner::Unix(l) => l.accept().map(|(s, _)| Pending::Ready(Stream::Unix(s))),
             Inner::Tcp(l, token) => {
                 let (s, _) = l.accept()?;
                 let _ = s.set_nodelay(true);
-                Ok(Pending { stream: Stream::Tcp(s), token: Some(Arc::clone(token)) })
+                Ok(Pending::Tcp(s, Arc::clone(token)))
             }
         }
     }
@@ -210,8 +210,11 @@ impl Listener {
 impl Pending {
     /// The connection, once it has proved it belongs to this user.
     pub fn open(self) -> Result<Stream, String> {
-        let Some(token) = self.token else { return Ok(self.stream) };
-        let Stream::Tcp(mut s) = self.stream else { return Err("unexpected stream".into()) };
+        let (mut s, token) = match self {
+            #[cfg(unix)]
+            Pending::Ready(stream) => return Ok(stream),
+            Pending::Tcp(s, token) => (s, token),
+        };
         s.set_read_timeout(Some(AUTH_TIMEOUT)).map_err(|e| e.to_string())?;
         // Byte by byte: what follows the token belongs to the caller's reader.
         let mut line = Vec::with_capacity(TOKEN_BYTES * 2 + 1);
