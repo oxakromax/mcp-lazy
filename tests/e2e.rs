@@ -334,10 +334,16 @@ fn a_wrong_token_is_rejected() {
     let text = fs::read_to_string(w.root.join("run/mcp-lazy.endpoint")).unwrap();
     let port: u16 = text.split(' ').next().unwrap().parse().unwrap();
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     writeln!(s, "{}\nfake", "0".repeat(64)).unwrap();
     let mut buf = Vec::new();
-    let _ = s.read_to_end(&mut buf);
-    assert!(buf.is_empty());
+    // The daemon closes the connection (a reset counts too) without answering.
+    match s.read_to_end(&mut buf) {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+            panic!("the daemon kept a connection with a wrong token open\n{}", w.log())
+        }
+        _ => assert!(buf.is_empty(), "{buf:?}"),
+    }
     assert!(wait_until(Duration::from_secs(5), || w.log().contains("wrong token")), "{}", w.log());
     c.close();
 }
