@@ -1,6 +1,6 @@
 //! Letting the agent (or the user) decide how long a real server stays up.
 //!
-//! A server with `"lifetime_tool": true` in servers.json gets one extra tool,
+//! Every server gets one extra tool (unless `"lifetime_tool": false` in servers.json),
 //! `mcp_lazy_lifetime`, answered by mcp-lazy itself:
 //! * `extend` keeps the server up for at least N more minutes (at most
 //!   `MAX_EXTEND`), even if it goes idle;

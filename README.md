@@ -232,7 +232,7 @@ Any stdio MCP server works: whatever you would put in your client's `command` an
 | `command`, `args`, `env`, `cwd` | how to start the real server |
 | `key_files` | extra files whose change means "the server was updated", for when the command itself does not change (a wrapper script, a launcher, an install record) |
 | `idle_timeout` | seconds without traffic before the real server is stopped; default `1800`; `0` keeps it until the session ends |
-| `lifetime_tool` | `true` adds the [`mcp_lazy_lifetime`](#server-lifetime) tool, so the agent can keep this server up longer or stop it; default `false` |
+| `lifetime_tool` | adds the [`mcp_lazy_lifetime`](#server-lifetime) tool, so the agent can keep this server up longer or stop it when done; default `true`, `false` leaves it out |
 
 **Secrets.** In `command`, `args`, `env` and `cwd`, `${NAME}` is replaced by an
 environment variable (`${NAME:-default}` falls back when it is unset or empty) and `{file:/path/to/secret}` by that file's contents (without
@@ -463,8 +463,8 @@ claude mcp add --scope user hub -- mcp-lazy hub --except big    # all but these
 The idle timer cannot know that an editor holds an unsaved document, or that you
 are done with a heavy server. Two ways to tell it:
 
-**The agent**, through a tool. With `"lifetime_tool": true` on a server, its tool
-list gains `mcp_lazy_lifetime`, answered by mcp-lazy itself:
+**The agent**, through a tool. Each server's tool list gains `mcp_lazy_lifetime`,
+answered by mcp-lazy itself:
 
 | action | effect |
 |---|---|
@@ -478,9 +478,11 @@ knows it is there and why. In a test with a spreadsheet server, Claude was told
 on its own. With the hub there is one such tool with a `server` parameter,
 listing only the servers that enable it.
 
-It is off by default, so servers without in-memory state don't carry an extra
-tool. For a server whose state must never be dropped, `idle_timeout: 0` is
-simpler than counting on the agent.
+It is on by default, so the agent can free a server as soon as it is done with
+it instead of leaving it up until the idle timer runs out. Each server then
+carries one more tool and a sentence in its instructions; set
+`"lifetime_tool": false` on a server to leave them out. For a server whose state
+must never be dropped, `idle_timeout: 0` is simpler than counting on the agent.
 
 **You**, from a terminal: `mcp-lazy keep NAME 2h` and `mcp-lazy stop NAME` act on
 that server in every open session, whether or not it has the tool, and
