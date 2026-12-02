@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn names() {
-        assert!(valid_name("figcraft"));
+        assert!(valid_name("filesystem"));
         assert!(valid_name("my_server-2.v1"));
         assert!(!valid_name(""));
         assert!(!valid_name("../etc"));

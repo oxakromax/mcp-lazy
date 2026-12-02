@@ -33,9 +33,9 @@ The first call to each server is slower by its start-up time (20–200 ms here).
 ## How it works
 
 ```
-MCP client ──stdio──▶ mcp-lazy connect figcraft ──unix socket──▶ mcp-lazy daemon ──stdio──▶ real server
-(Claude Code,         (one per server entry,                     (one per user,            (one per session,
- Codex, opencode)      ~2.7 MB, std-only Rust)                    shared by all clients)     only while used)
+MCP client ──stdio──▶ mcp-lazy connect NAME ──unix socket──▶ mcp-lazy daemon ──stdio──▶ real server
+(Claude Code,         (one per server entry,                 (one per user,            (one per session,
+ Codex, opencode)      ~2.7 MB, std-only Rust)                shared by all clients)     only while used)
 ```
 
 - `mcp-lazy connect NAME` is what the client runs. It forwards stdin/stdout to
@@ -44,8 +44,8 @@ MCP client ──stdio──▶ mcp-lazy connect figcraft ──unix socket─�
   real servers, and exits after 10 minutes without connections.
 - Each client session gets its own real server process, so open documents and
   other state are never shared between sessions.
-- Lazy start works per server, not per tool: calling one figcraft tool starts
-  figcraft (all its tools), and nothing else.
+- Lazy start works per server, not per tool: calling one tool of a server starts
+  that server (all its tools), and nothing else.
 
 ### The cache
 
@@ -73,14 +73,27 @@ process groups, so macOS should work, but it has not been tested there.
 
 `$XDG_CONFIG_HOME/mcp-lazy/servers.json` (usually `~/.config/mcp-lazy/servers.json`):
 
+Any stdio MCP server works: whatever you would put in your client's `command` and
+`args` goes here instead.
+
 ```json
 {
-  "figcraft": {
-    "command": "/home/me/.local/bin/figcraft-cli",
-    "args": ["mcp", "--automation-read-root", "/home/me/Documents"],
-    "env": {},
-    "key_files": ["/home/me/.local/share/some-launcher/installed.json"],
-    "idle_timeout": 1800
+  "filesystem": {
+    "command": "npx",
+    "args": ["-y", "@modelcontextprotocol/server-filesystem@2.4.1", "/home/me/projects"]
+  },
+  "git": {
+    "command": "uvx",
+    "args": ["mcp-server-git==2026.11.27"],
+    "idle_timeout": 0
+  },
+  "my-tool": {
+    "command": "/opt/my-tool/bin/my-tool-mcp",
+    "args": ["--stdio"],
+    "env": { "MY_TOOL_TOKEN": "..." },
+    "cwd": "/opt/my-tool",
+    "key_files": ["/opt/my-tool/VERSION"],
+    "idle_timeout": 600
   }
 }
 ```
@@ -88,10 +101,16 @@ process groups, so macOS should work, but it has not been tested there.
 | field | meaning |
 |---|---|
 | `command`, `args`, `env`, `cwd` | how to start the real server |
-| `key_files` | extra files whose change means "the server was updated" (e.g. a launcher's install record when the command is a wrapper script) |
+| `key_files` | extra files whose change means "the server was updated", for when the command itself does not change (a wrapper script, a launcher, an install record) |
 | `idle_timeout` | seconds without traffic before the real server is stopped; default 1800, `0` = keep it until the session ends |
 
 Server names may use letters, digits, `-`, `_` and `.`.
+
+**Package runners (`npx`, `uvx`, ...).** mcp-lazy can only notice an update when
+something in the key changes. With an unpinned package (`npx -y some-server`) the
+runner may fetch a newer version while the key stays the same, so the cached tool
+list can lag behind. Pin the version in `args`, as above, and bump it to update;
+or list a file in `key_files` that changes when you upgrade.
 
 ### 2. Point your client at it
 
@@ -111,15 +130,15 @@ By hand, every client just runs `mcp-lazy connect NAME`:
 **Claude Code**
 
 ```bash
-claude mcp add --scope user figcraft -- mcp-lazy connect figcraft
+claude mcp add --scope user filesystem -- mcp-lazy connect filesystem
 ```
 
 **Codex** (`~/.codex/config.toml`)
 
 ```toml
-[mcp_servers.figcraft]
+[mcp_servers.filesystem]
 command = "mcp-lazy"
-args = ["connect", "figcraft"]
+args = ["connect", "filesystem"]
 ```
 
 **opencode** (`opencode.json`)
@@ -127,7 +146,7 @@ args = ["connect", "figcraft"]
 ```json
 {
   "mcp": {
-    "figcraft": { "type": "local", "command": ["mcp-lazy", "connect", "figcraft"], "enabled": true }
+    "filesystem": { "type": "local", "command": ["mcp-lazy", "connect", "filesystem"], "enabled": true }
   }
 }
 ```
