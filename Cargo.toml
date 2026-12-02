@@ -1,6 +1,6 @@
 [package]
 name = "mcp-lazy"
-version = "0.2.0"
+version = "0.2.0-rc.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Start stdio MCP servers only when a tool is actually called"
@@ -11,6 +11,8 @@ keywords = ["mcp", "model-context-protocol", "lazy", "proxy", "claude"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
+getrandom = "0.4.3"
+minisign-verify = "0.3.0"
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [features]
@@ -32,3 +34,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[dev-dependencies]
+blake2 = "0.11.0"
+ed25519-dalek = "3.0.0"
+sha2 = "0.11.3"

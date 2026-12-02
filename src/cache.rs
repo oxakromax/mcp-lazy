@@ -1,13 +1,13 @@
 //! Cached `initialize` result and list answers, one file per server and key.
 
 use crate::log::log;
+use crate::proc;
 use crate::server::{self, Spec};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -36,18 +36,15 @@ pub fn valid_name(name: &str) -> bool {
         && !name.starts_with('.')
 }
 
-fn resolve(cmd: &str) -> Option<PathBuf> {
-    if cmd.contains('/') {
-        return Some(PathBuf::from(cmd));
-    }
-    env::split_paths(&env::var_os("PATH")?).map(|d| d.join(cmd)).find(|p| p.is_file())
-}
-
 fn hash_file(h: &mut DefaultHasher, path: &Path) {
     path.hash(h);
     match fs::metadata(path) {
         // metadata() follows symlinks: an updated target changes the key.
-        Ok(m) => (m.mtime(), m.mtime_nsec(), m.size(), m.ino()).hash(h),
+        Ok(m) => {
+            (m.modified().ok(), m.len()).hash(h);
+            #[cfg(unix)]
+            std::os::unix::fs::MetadataExt::ino(&m).hash(h);
+        }
         Err(_) => "missing".hash(h),
     }
 }
@@ -56,7 +53,7 @@ pub fn file_for(cache_dir: &Path, name: &str, spec: &Spec, protocol: &str) -> Pa
     let mut h = DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut h);
     (&spec.command, &spec.args, &spec.env, &spec.cwd, protocol).hash(&mut h);
-    if let Some(p) = resolve(&spec.command) {
+    if let Some(p) = proc::resolve_command(&spec.command) {
         hash_file(&mut h, &p);
     }
     for k in &spec.key_files {

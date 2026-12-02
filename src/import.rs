@@ -15,7 +15,6 @@ use crate::paths::Paths;
 use serde_json::{json, Map, Value};
 use std::env;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,7 +51,7 @@ impl Client {
     }
 
     pub fn default_path(self) -> Result<PathBuf, String> {
-        let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
+        let home = crate::paths::home()?;
         let config = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
         Ok(match self {
             Client::Claude => home.join(".claude.json"),
@@ -200,7 +199,7 @@ fn is_mcp_lazy(entry: &Value, client: Client, exe: &str) -> bool {
         Client::Opencode => entry.pointer("/command/0").and_then(Value::as_str),
         _ => entry.get("command").and_then(Value::as_str),
     };
-    cmd.is_some_and(|c| c == exe || Path::new(c).file_name().is_some_and(|f| f == "mcp-lazy"))
+    cmd.is_some_and(|c| c == exe || Path::new(c).file_stem().is_some_and(|f| f == "mcp-lazy"))
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -223,8 +222,9 @@ pub fn write_json(path: &Path, v: &Value) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn stamp(path: &Path) -> Option<(i64, i64, u64)> {
-    fs::metadata(path).ok().map(|m| (m.mtime(), m.mtime_nsec(), m.size()))
+/// When a file last changed, and its size: enough to notice that someone rewrote it.
+pub fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
 }
 
 pub struct Options {

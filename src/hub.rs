@@ -23,11 +23,11 @@ use crate::daemon::{id_key, load_all, lock, Control, Daemon};
 use crate::lifetime::{self, Action};
 use crate::log::log;
 use crate::server::{self, encode, Server, Spec};
+use crate::transport::Stream;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
@@ -227,7 +227,7 @@ impl Backend {
 struct Hub {
     d: Arc<Daemon>,
     sel: Selection,
-    writer: Mutex<UnixStream>,
+    writer: Mutex<Stream>,
     closed: AtomicBool,
     init_params: Mutex<Option<Value>>,
     backends: Mutex<BTreeMap<String, Arc<Backend>>>,
@@ -240,7 +240,7 @@ struct Hub {
     sync_lock: Mutex<()>,
 }
 
-pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<UnixStream>, writer: UnixStream) {
+pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<Stream>, writer: Stream) {
     log!("hub: new session ({})", sel.to_json());
     let hub = Arc::new(Hub {
         d,
@@ -880,7 +880,7 @@ or to stop it when you are done (stop).",
     }
 
     /// Client -> servers.
-    fn run(self: &Arc<Self>, mut reader: BufReader<UnixStream>) {
+    fn run(self: &Arc<Self>, mut reader: BufReader<Stream>) {
         loop {
             let mut raw = Vec::new();
             match reader.read_until(b'\n', &mut raw) {

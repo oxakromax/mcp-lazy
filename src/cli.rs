@@ -4,10 +4,10 @@ use crate::cache::{self, Cache};
 use crate::daemon::{load_all, CONTROL_HEADER, STATUS_HEADER};
 use crate::paths::Paths;
 use crate::server::Spec;
+use crate::transport;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
 /// Used when no client has connected yet, so no protocol version is known.
@@ -51,11 +51,11 @@ pub fn status(args: &[String]) -> Result<(), String> {
         _ => return Err("usage: mcp-lazy status [--json]".into()),
     };
     let paths = Paths::new()?;
-    let Ok(mut sock) = UnixStream::connect(&paths.socket) else {
+    let Ok(mut sock) = transport::connect(&paths) else {
         if as_json {
             println!("{}", json!({"running": false}));
         } else {
-            println!("The mcp-lazy daemon is not running (no {}).", paths.socket.display());
+            println!("The mcp-lazy daemon is not running (no {}).", transport::endpoint(&paths).display());
             println!("It starts by itself when a client connects.");
         }
         return Ok(());
@@ -210,7 +210,7 @@ pub fn lifetime(cmd: &str, args: &[String]) -> Result<(), String> {
         return Err(format!("at most {}h", max / 3600));
     }
     let paths = Paths::new()?;
-    let mut sock = UnixStream::connect(&paths.socket).map_err(|_| "the mcp-lazy daemon is not running".to_string())?;
+    let mut sock = transport::connect(&paths).map_err(|_| "the mcp-lazy daemon is not running".to_string())?;
     let req = json!({"server": server, "action": cmd, "secs": secs});
     sock.write_all(format!("{CONTROL_HEADER}{req}\n").as_bytes()).map_err(|e| e.to_string())?;
     let mut text = String::new();
