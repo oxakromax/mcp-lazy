@@ -1,7 +1,7 @@
 //! `mcp-lazy status` and `mcp-lazy warmup`.
 
 use crate::cache::{self, Cache};
-use crate::daemon::{load_all, STATUS_HEADER};
+use crate::daemon::{load_all, CONTROL_HEADER, STATUS_HEADER};
 use crate::paths::Paths;
 use crate::server::Spec;
 use serde_json::{json, Value};
@@ -193,6 +193,44 @@ pub fn warmup(args: &[String]) -> Result<(), String> {
     }
     if failed > 0 {
         return Err(format!("{failed} server(s) could not be probed"));
+    }
+    Ok(())
+}
+
+/// `mcp-lazy keep NAME DURATION` and `mcp-lazy stop NAME`, in every open session that has NAME.
+pub fn lifetime(cmd: &str, args: &[String]) -> Result<(), String> {
+    let (server, secs) = match (cmd, args) {
+        ("keep", [name, dur]) => (name.clone(), crate::lifetime::parse_duration(dur)?.as_secs()),
+        ("stop", [name]) => (name.clone(), 0),
+        ("keep", _) => return Err("usage: mcp-lazy keep NAME DURATION   (e.g. 90m, 2h; off clears)".into()),
+        _ => return Err("usage: mcp-lazy stop NAME".into()),
+    };
+    let max = crate::lifetime::MAX_EXTEND.as_secs();
+    if secs > max {
+        return Err(format!("at most {}h", max / 3600));
+    }
+    let paths = Paths::new()?;
+    let mut sock = UnixStream::connect(&paths.socket).map_err(|_| "the mcp-lazy daemon is not running".to_string())?;
+    let req = json!({"server": server, "action": cmd, "secs": secs});
+    sock.write_all(format!("{CONTROL_HEADER}{req}\n").as_bytes()).map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    sock.read_to_string(&mut text).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(text.trim()).map_err(|e| format!("unexpected answer from the daemon: {e}"))?;
+    if let Some(e) = v["error"].as_str() {
+        return Err(e.to_string());
+    }
+    let results = v["results"].as_array().cloned().unwrap_or_default();
+    if results.is_empty() {
+        return Err(format!("no open session uses {server:?}"));
+    }
+    let mut failed = 0;
+    for (i, r) in results.iter().enumerate() {
+        let prefix = if results.len() > 1 { format!("session {}: ", i + 1) } else { String::new() };
+        println!("{prefix}{}", r["text"].as_str().unwrap_or(""));
+        failed += usize::from(r["ok"] != true);
+    }
+    if failed > 0 {
+        return Err(format!("{failed} of {} sessions refused", results.len()));
     }
     Ok(())
 }

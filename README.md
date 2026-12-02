@@ -68,6 +68,7 @@ mcp-lazy status
 - [Commands](#commands)
 - [`connect` or `hub`?](#connect-or-hub)
 - [The hub in detail](#the-hub-in-detail)
+- [Server lifetime](#server-lifetime)
 - [Things to know](#things-to-know)
 - [Troubleshooting](#troubleshooting)
 - [Going back](#going-back)
@@ -167,6 +168,7 @@ Any stdio MCP server works: whatever you would put in your client's `command` an
 | `command`, `args`, `env`, `cwd` | how to start the real server |
 | `key_files` | extra files whose change means "the server was updated", for when the command itself does not change (a wrapper script, a launcher, an install record) |
 | `idle_timeout` | seconds without traffic before the real server is stopped; default `1800`; `0` keeps it until the session ends |
+| `lifetime_tool` | `true` adds the [`mcp_lazy_lifetime`](#server-lifetime) tool, so the agent can keep this server up longer or stop it; default `false` |
 
 **Secrets.** In `command`, `args`, `env` and `cwd`, `${NAME}` is replaced by an
 environment variable and `{file:/path/to/secret}` by that file's contents (without
@@ -249,6 +251,8 @@ args = ["connect", "filesystem"]
 | `mcp-lazy run [--idle-timeout SECS] [--] COMMAND [ARGS...]` | the same for a server written right in the client's config, without `servers.json` |
 | `mcp-lazy hub [--only a,b] [--except a,b]` | one client entry for many servers; see [below](#connect-or-hub) |
 | `mcp-lazy status [--json]` | the daemon, every open connection, and each server's state, PID, memory and idle time |
+| `mcp-lazy keep NAME DURATION` | keeps `NAME` running for at least `DURATION` (`90m`, `2h`, at most `4h`; `off` clears) in every open session |
+| `mcp-lazy stop NAME` | stops `NAME` now in every open session that runs it (refused while a call is in progress) |
 | `mcp-lazy warmup [--force] [NAME...]` | probes servers now so the first session after an install or update does not wait; `--force` probes even when cached |
 | `mcp-lazy import claude [--write]` | moves Claude Code's stdio servers to `connect` entries |
 | `mcp-lazy daemon` | the shared daemon; started for you by the other commands |
@@ -332,6 +336,34 @@ claude mcp add --scope user hub -- mcp-lazy hub --except big    # all but these
 - Requests a server sends to the client (sampling, roots, elicitation) get a hub
   id, so two servers cannot clash, and the answer goes back to the right server.
 
+## Server lifetime
+
+The idle timer cannot know that an editor holds an unsaved document, or that you
+are done with a heavy server. Two ways to tell it:
+
+**The agent**, through a tool. With `"lifetime_tool": true` on a server, its tool
+list gains `mcp_lazy_lifetime`, answered by mcp-lazy itself:
+
+| action | effect |
+|---|---|
+| `extend` with `minutes` (1–240) | keeps the server running at least that long, even when idle |
+| `stop` | stops it now and frees its memory; unsaved state is lost, and the next call starts it again |
+| `status` | whether it runs, and when it would stop |
+
+The server's `instructions` get a short paragraph about the tool, so the agent
+knows it is there and why. In a test with a spreadsheet server, Claude was told
+"I'll be back in 45 minutes, don't lose this" and called `extend` for 60 minutes
+on its own. With the hub there is one such tool with a `server` parameter,
+listing only the servers that enable it.
+
+It is off by default, so servers without in-memory state don't carry an extra
+tool. For a server whose state must never be dropped, `idle_timeout: 0` is
+simpler than counting on the agent.
+
+**You**, from a terminal: `mcp-lazy keep NAME 2h` and `mcp-lazy stop NAME` act on
+that server in every open session, whether or not it has the tool, and
+`mcp-lazy status` shows the remaining extension.
+
 ## Things to know
 
 - **Stopping loses in-memory state.** When a server is stopped after
@@ -405,7 +437,7 @@ The integration tests run the real binary against a small fake MCP server
 (`src/bin/fake_server.rs`). They cover lazy start, the shared cache, idle stop
 and restart, long calls outliving the idle timer, update notifications, `run`
 with the client's environment, secret expansion, errors from crashing or missing
-servers, `status` and `warmup`; and, for the hub, routing by prefix, each server
+servers, `status`, `warmup`, the lifetime tool and `keep`/`stop`; and, for the hub, routing by prefix, each server
 starting on its own first call, prompt and resource prefixes, `--only`/`--except`,
 and servers added and removed while a session is open.
 

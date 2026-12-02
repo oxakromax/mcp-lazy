@@ -19,7 +19,8 @@
 
 use crate::cache::{valid_name, LIST_METHODS};
 use crate::connect;
-use crate::daemon::{id_key, load_all, lock, Daemon};
+use crate::daemon::{id_key, load_all, lock, Control, Daemon};
+use crate::lifetime::{self, Action};
 use crate::log::log;
 use crate::server::{self, encode, Server, Spec};
 use serde_json::{json, Value};
@@ -29,7 +30,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -186,6 +187,8 @@ struct BState {
     queue: Vec<(Vec<u8>, Option<String>)>,
     /// No longer in servers.json (or no longer selected).
     removed: bool,
+    /// Kept up at least until then (`mcp_lazy_lifetime extend`, `mcp-lazy keep`).
+    keep_until: Option<Instant>,
 }
 
 struct Backend {
@@ -209,6 +212,7 @@ impl Backend {
                 starting: false,
                 queue: Vec::new(),
                 removed: false,
+                keep_until: None,
             }),
             generation: AtomicU64::new(0),
             internal: Mutex::new(HashMap::new()),
@@ -255,8 +259,8 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<UnixStream>, writ
         let h = Arc::clone(&hub);
         thread::spawn(move || h.watch());
     }
-    let weak = Arc::downgrade(&hub);
-    let reg = hub.d.register(Box::new(move || weak.upgrade().map(|h| h.status()).unwrap_or(Value::Null)));
+    let weak: Weak<dyn Control> = Arc::downgrade(&hub) as Weak<dyn Control>;
+    let reg = hub.d.register(weak);
     hub.run(reader);
     hub.d.unregister(reg);
     hub.closed.store(true, Ordering::SeqCst);
@@ -270,8 +274,75 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<UnixStream>, writ
     }
 }
 
-impl Hub {
+impl Control for Hub {
     fn status(&self) -> Value {
+        self.status_json()
+    }
+
+    fn control(&self, server: &str, action: &Action) -> Option<Result<String, String>> {
+        let b = lock(&self.backends).get(server).cloned()?;
+        Some(self.lifetime(&b, action))
+    }
+}
+
+impl Hub {
+    /// Servers of this hub that offer the lifetime tool.
+    fn lifetime_servers(&self) -> Vec<String> {
+        self.active().into_iter().filter(|b| lock(&b.st).spec.lifetime_tool).map(|b| b.name.clone()).collect()
+    }
+
+    fn lifetime(&self, b: &Backend, action: &Action) -> Result<String, String> {
+        let mut st = lock(&b.st);
+        let mut state = match &st.live {
+            Some(l) => lifetime::State {
+                running: true,
+                pid: Some(l.server.pid()),
+                last: Some(l.last),
+                in_flight: l.in_flight.len(),
+                idle_timeout: st.spec.idle_timeout,
+                keep_until: st.keep_until,
+            },
+            None => lifetime::State {
+                running: false,
+                pid: None,
+                last: None,
+                in_flight: 0,
+                idle_timeout: st.spec.idle_timeout,
+                keep_until: st.keep_until,
+            },
+        };
+        let (text, stop) = lifetime::apply(&b.name, &mut state, action)?;
+        st.keep_until = state.keep_until;
+        let taken = if stop { st.live.take() } else { None };
+        drop(st);
+        if let Some(l) = taken {
+            log!("hub: {}: stopping the real server on request", b.name);
+            l.server.finish();
+        }
+        Ok(text)
+    }
+
+    /// Answer `tools/call mcp_lazy_lifetime {server, ...}` here.
+    fn lifetime_call(&self, id: &Value, msg: &Value) {
+        let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
+        let server = args.get("server").and_then(Value::as_str).unwrap_or("");
+        let result = (|| {
+            let offered = self.lifetime_servers();
+            if !offered.iter().any(|n| n == server) {
+                return Err(format!("`server` must be one of: {}", offered.join(", ")));
+            }
+            let b = lock(&self.backends).get(server).cloned().ok_or("no such server")?;
+            let action = Action::from_args(&args)?;
+            self.lifetime(&b, &action)
+        })();
+        let result = match result {
+            Ok(t) => lifetime::text_result(&t, false),
+            Err(e) => lifetime::text_result(&e, true),
+        };
+        self.reply(id, result);
+    }
+
+    fn status_json(&self) -> Value {
         let backends: Vec<Arc<Backend>> = lock(&self.backends).values().cloned().collect();
         let servers: Vec<Value> = backends
             .iter()
@@ -284,6 +355,8 @@ impl Hub {
                 };
                 v["name"] = json!(b.name);
                 v["idle_timeout_secs"] = json!(st.spec.idle_timeout.map(|d| d.as_secs()));
+                v["kept_secs"] =
+                    json!(st.keep_until.and_then(|k| k.checked_duration_since(Instant::now())).map(|d| d.as_secs()));
                 v
             })
             .collect();
@@ -565,6 +638,12 @@ impl Hub {
         for b in self.active() {
             all.extend(self.items(&b, method, field).into_iter().map(|i| prefix_item(&b.prefix, method, i)));
         }
+        if method == "tools/list" {
+            let servers = self.lifetime_servers();
+            if !servers.is_empty() {
+                all.push(lifetime::tool_def(Some(&servers)));
+            }
+        }
         json!({ field: all })
     }
 
@@ -713,6 +792,16 @@ impl Hub {
                 instructions.push_str(&format!("\n\n## {}\n\n{text}", b.prefix));
             }
         }
+        let kept = self.lifetime_servers();
+        if !kept.is_empty() {
+            instructions.push_str(&format!(
+                "\n\n## mcp-lazy\n\nmcp-lazy starts each server on demand and stops it after a while without use, \
+which loses anything it holds unsaved. For {}, use the `{}` tool to keep a server running longer (extend) \
+or to stop it when you are done (stop).",
+                kept.join(", "),
+                lifetime::TOOL
+            ));
+        }
         let result = json!({
             "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
             "capabilities": caps,
@@ -736,8 +825,9 @@ impl Hub {
                 let stopped = {
                     let mut st = lock(&b.st);
                     let (idle, removed) = (st.spec.idle_timeout, st.removed);
+                    let kept = st.keep_until.is_some_and(|k| Instant::now() < k);
                     let stop = st.live.as_ref().is_some_and(|l| {
-                        l.in_flight.is_empty() && (removed || idle.is_some_and(|t| l.last.elapsed() >= t))
+                        l.in_flight.is_empty() && (removed || (!kept && idle.is_some_and(|t| l.last.elapsed() >= t)))
                     });
                     if stop {
                         st.live.take().map(|l| (l, removed, idle))
@@ -866,6 +956,10 @@ impl Hub {
                     }
                 }
                 self.reply(&id, json!({}));
+                continue;
+            }
+            if method == "tools/call" && msg.pointer("/params/name").and_then(Value::as_str) == Some(lifetime::TOOL) {
+                self.lifetime_call(&id, &msg);
                 continue;
             }
             let mut params = msg.get("params").cloned().unwrap_or_else(|| json!({}));

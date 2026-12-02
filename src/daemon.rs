@@ -17,6 +17,7 @@
 
 use crate::cache::{valid_name, Cache, LIST_METHODS};
 use crate::hub;
+use crate::lifetime::{self, Action};
 use crate::log::log;
 use crate::paths::Paths;
 use crate::server::{self, encode, Server, Spec};
@@ -30,7 +31,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -100,18 +101,22 @@ pub(crate) struct Daemon {
     active: Mutex<(usize, Instant)>,
     pub(crate) update_check: Duration,
     started: Instant,
-    /// What `mcp-lazy status` reports, one entry per open connection.
-    sessions: Mutex<BTreeMap<u64, StatusFn>>,
+    /// Every open connection, for `mcp-lazy status`, `keep` and `stop`.
+    sessions: Mutex<BTreeMap<u64, Weak<dyn Control>>>,
     next_session: AtomicU64,
 }
 
-/// Reports one connection's state for `mcp-lazy status`.
-pub(crate) type StatusFn = Box<dyn Fn() -> Value + Send + Sync>;
+/// What the daemon can ask of an open connection.
+pub(crate) trait Control: Send + Sync {
+    fn status(&self) -> Value;
+    /// Apply `action` to `server` if this connection serves it.
+    fn control(&self, server: &str, action: &Action) -> Option<Result<String, String>>;
+}
 
 impl Daemon {
-    pub(crate) fn register(&self, f: StatusFn) -> u64 {
+    pub(crate) fn register(&self, c: Weak<dyn Control>) -> u64 {
         let id = self.next_session.fetch_add(1, Ordering::SeqCst);
-        lock(&self.sessions).insert(id, f);
+        lock(&self.sessions).insert(id, c);
         id
     }
 
@@ -119,12 +124,17 @@ impl Daemon {
         lock(&self.sessions).remove(&id);
     }
 
+    /// The live connections; taken out of the lock first, since each takes its own locks.
+    fn connections(&self) -> Vec<Arc<dyn Control>> {
+        lock(&self.sessions).values().filter_map(Weak::upgrade).collect()
+    }
+
+    fn control(&self, server: &str, action: &Action) -> Vec<Result<String, String>> {
+        self.connections().iter().filter_map(|c| c.control(server, action)).collect()
+    }
+
     fn status(&self) -> Value {
-        // Collect the reporters first: each one takes its own session's locks.
-        let reports: Vec<Value> = {
-            let s = lock(&self.sessions);
-            s.values().map(|f| f()).collect()
-        };
+        let reports: Vec<Value> = self.connections().iter().map(|c| c.status()).collect();
         json!({
             "pid": std::process::id(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -174,9 +184,116 @@ struct Session {
     served: Mutex<Option<Value>>,
     closed: AtomicBool,
     generation: AtomicU64,
+    /// Kept up at least until then (`mcp_lazy_lifetime extend`, `mcp-lazy keep`).
+    keep_until: Mutex<Option<Instant>>,
+    /// `tools/list` requests sent to the live server, to add the lifetime tool to the answer.
+    list_ids: Mutex<HashSet<String>>,
+}
+
+impl Control for Session {
+    fn status(&self) -> Value {
+        self.status_json()
+    }
+
+    fn control(&self, server: &str, action: &Action) -> Option<Result<String, String>> {
+        (self.name == server).then(|| self.lifetime(action))
+    }
 }
 
 impl Session {
+    fn lifetime_tool(&self) -> bool {
+        lock(&self.spec).lifetime_tool
+    }
+
+    fn lifetime_state(&self) -> lifetime::State {
+        let idle_timeout = lock(&self.spec).idle_timeout;
+        let keep_until = *lock(&self.keep_until);
+        match lock(&self.live).as_ref() {
+            Some(l) => lifetime::State {
+                running: true,
+                pid: Some(l.server.pid()),
+                last: Some(l.last),
+                in_flight: l.in_flight.len(),
+                idle_timeout,
+                keep_until,
+            },
+            None => lifetime::State { running: false, pid: None, last: None, in_flight: 0, idle_timeout, keep_until },
+        }
+    }
+
+    fn lifetime(&self, action: &Action) -> Result<String, String> {
+        let mut st = self.lifetime_state();
+        let (text, stop) = lifetime::apply(&self.name, &mut st, action)?;
+        *lock(&self.keep_until) = st.keep_until;
+        if stop {
+            let taken = {
+                let mut live = lock(&self.live);
+                if live.as_ref().is_some_and(|l| l.in_flight.is_empty()) {
+                    live.take()
+                } else {
+                    None
+                }
+            };
+            match taken {
+                Some(l) => {
+                    log!("{}: stopping the real server on request", self.name);
+                    l.server.finish();
+                }
+                None => return Err(format!("{} got a new call meanwhile; try again", self.name)),
+            }
+        }
+        Ok(text)
+    }
+
+    /// Answer `tools/call mcp_lazy_lifetime` here. Returns false for any other message.
+    fn lifetime_call(&self, msg: &Value) -> bool {
+        if msg.get("method").and_then(Value::as_str) != Some("tools/call")
+            || msg.pointer("/params/name").and_then(Value::as_str) != Some(lifetime::TOOL)
+            || !self.lifetime_tool()
+        {
+            return false;
+        }
+        let Some(id) = msg.get("id") else { return true };
+        let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
+        let result = match Action::from_args(&args).and_then(|a| self.lifetime(&a)) {
+            Ok(text) => lifetime::text_result(&text, false),
+            Err(e) => lifetime::text_result(&e, true),
+        };
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        true
+    }
+
+    /// A tools/list answer with the lifetime tool added.
+    fn with_lifetime_tool(&self, mut list: Value) -> Value {
+        if self.lifetime_tool() {
+            if !list.get("tools").is_some_and(Value::is_array) {
+                list["tools"] = json!([]);
+            }
+            if let Some(a) = list["tools"].as_array_mut() {
+                a.retain(|t| t["name"] != lifetime::TOOL);
+                a.push(lifetime::tool_def(None));
+            }
+        }
+        list
+    }
+
+    /// The initialize result as the client sees it.
+    fn client_init(&self, init: &Value) -> Value {
+        let mut init = with_list_changed(init.clone());
+        if self.lifetime_tool() {
+            let note = lifetime::instructions_note(lock(&self.spec).idle_timeout);
+            let text = match init.get("instructions").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
+                Some(t) => format!("{t}\n\n{note}"),
+                None => note,
+            };
+            init["instructions"] = json!(text);
+            if init.pointer("/capabilities/tools").is_none() {
+                init["capabilities"]["tools"] = json!({"listChanged": true});
+            }
+        }
+        init
+    }
+
     fn send_raw(&self, line: &[u8]) {
         let mut w = lock(&self.writer);
         if w.write_all(line).and_then(|_| w.flush()).is_err() {
@@ -196,7 +313,7 @@ impl Session {
         lock(&self.live).is_some()
     }
 
-    fn status(&self) -> Value {
+    fn status_json(&self) -> Value {
         let spec = lock(&self.spec).clone();
         let mut v = match lock(&self.live).as_ref() {
             Some(l) => server_status(l.server.pid(), l.last, l.in_flight.len()),
@@ -206,6 +323,8 @@ impl Session {
         v["name"] = json!(self.name);
         v["connected_secs"] = json!(self.started.elapsed().as_secs());
         v["idle_timeout_secs"] = json!(spec.idle_timeout.map(|d| d.as_secs()));
+        v["kept_secs"] =
+            json!(lock(&self.keep_until).and_then(|k| k.checked_duration_since(Instant::now())).map(|d| d.as_secs()));
         if self.adhoc {
             v["command"] = json!(std::iter::once(spec.command).chain(spec.args).collect::<Vec<_>>().join(" "));
         }
@@ -278,12 +397,16 @@ impl Session {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            if let Ok(m) = serde_json::from_slice::<Value>(&line) {
+            if let Ok(mut m) = serde_json::from_slice::<Value>(&line) {
                 let is_response = m.get("method").is_none() && (m.get("result").is_some() || m.get("error").is_some());
-                if let (true, Some(id)) = (is_response, m.get("id")) {
+                if let (true, Some(id)) = (is_response, m.get("id").cloned()) {
                     if let Some(l) = lock(&self.live).as_mut().filter(|l| l.generation == generation) {
-                        l.in_flight.remove(&id_key(id));
+                        l.in_flight.remove(&id_key(&id));
                         l.last = Instant::now();
+                    }
+                    if lock(&self.list_ids).remove(&id_key(&id)) && m.get("result").is_some() {
+                        m["result"] = self.with_lifetime_tool(m["result"].take());
+                        line = encode(&m);
                     }
                 }
             }
@@ -323,10 +446,11 @@ impl Session {
             let step = idle.unwrap_or(Duration::MAX).min(Duration::from_secs(5)).max(Duration::from_millis(200));
             thread::sleep(step.min(self.d.update_check.max(Duration::from_millis(200))));
             if let Some(timeout) = idle {
+                let kept = lock(&self.keep_until).is_some_and(|k| Instant::now() < k);
                 let stopped = {
                     let mut live = lock(&self.live);
                     match live.as_ref() {
-                        Some(l) if l.in_flight.is_empty() && l.last.elapsed() >= timeout => live.take(),
+                        Some(l) if !kept && l.in_flight.is_empty() && l.last.elapsed() >= timeout => live.take(),
                         _ => None,
                     }
                 };
@@ -380,6 +504,14 @@ impl Session {
                 continue;
             }
             let msg: Option<Value> = serde_json::from_slice(&raw).ok();
+            if msg.as_ref().is_some_and(|m| self.lifetime_call(m)) {
+                continue;
+            }
+            if let Some(m) = msg.as_ref().filter(|m| m["method"] == "tools/list" && self.lifetime_tool()) {
+                if let Some(id) = m.get("id") {
+                    lock(&self.list_ids).insert(id_key(id));
+                }
+            }
             if self.forward(&raw, msg.as_ref()) {
                 continue;
             }
@@ -391,7 +523,7 @@ impl Session {
                 *lock(&self.init_params) = Some(msg.get("params").cloned().unwrap_or_else(|| json!({})));
                 match self.current() {
                     Ok(c) => {
-                        let init = with_list_changed(c["initialize"].clone());
+                        let init = self.client_init(&c["initialize"]);
                         self.send(&json!({"jsonrpc": "2.0", "id": id, "result": init}));
                         *lock(&self.served) = Some(c);
                     }
@@ -413,9 +545,14 @@ impl Session {
             if LIST_METHODS.iter().any(|(m, _, _)| *m == method) && first_page {
                 match self.current() {
                     Ok(c) => {
-                        match c["lists"].get(method) {
-                            Some(list) => self.send(&json!({"jsonrpc": "2.0", "id": id, "result": list})),
-                            None => self.reply_error(&id, -32601, &format!("Method not found: {method}")),
+                        match (c["lists"].get(method), method == "tools/list" && self.lifetime_tool()) {
+                            (list, true) => {
+                                let list = self.with_lifetime_tool(list.cloned().unwrap_or_else(|| json!({})));
+                                lock(&self.list_ids).remove(&id_key(&id));
+                                self.send(&json!({"jsonrpc": "2.0", "id": id, "result": list}))
+                            }
+                            (Some(list), false) => self.send(&json!({"jsonrpc": "2.0", "id": id, "result": list})),
+                            (None, false) => self.reply_error(&id, -32601, &format!("Method not found: {method}")),
                         }
                         *lock(&self.served) = Some(c);
                     }
@@ -451,6 +588,36 @@ impl Session {
 pub(crate) const STATUS_HEADER: &str = "@status";
 /// First line of a `mcp-lazy run` connection: `@run {json}`.
 pub(crate) const RUN_HEADER: &str = "@run ";
+/// First line of `mcp-lazy keep` / `stop`: `@control {"server", "action", "secs"}`.
+pub(crate) const CONTROL_HEADER: &str = "@control ";
+
+fn control_request(d: &Daemon, req: &str) -> Value {
+    let parsed: Result<(String, Action), String> = (|| {
+        let v: Value = serde_json::from_str(req).map_err(|e| format!("bad request: {e}"))?;
+        let server = v["server"].as_str().ok_or("`server` is required")?.to_string();
+        let action = match v["action"].as_str() {
+            Some("keep") => Action::Extend(Duration::from_secs(v["secs"].as_u64().unwrap_or(0))),
+            Some("stop") => Action::Stop,
+            Some("status") => Action::Status,
+            _ => return Err("`action` must be keep, stop or status".into()),
+        };
+        Ok((server, action))
+    })();
+    match parsed {
+        Ok((server, action)) => {
+            let results: Vec<Value> = d
+                .control(&server, &action)
+                .into_iter()
+                .map(|r| match r {
+                    Ok(t) => json!({"ok": true, "text": t}),
+                    Err(e) => json!({"ok": false, "text": e}),
+                })
+                .collect();
+            json!({"server": server, "results": results})
+        }
+        Err(e) => json!({"error": e}),
+    }
+}
 
 /// A connection we cannot serve: answer its first request with the reason, so
 /// the client shows it instead of a bare "connection closed".
@@ -515,6 +682,11 @@ fn handle(conn: UnixStream, d: Arc<Daemon>) {
             let _ = w.write_all(&encode(&d.status()));
             return Ok(());
         }
+        if let Some(req) = name.strip_prefix(CONTROL_HEADER) {
+            let mut w = writer;
+            let _ = w.write_all(&encode(&control_request(&d, req.trim_end())));
+            return Ok(());
+        }
         if let Some(selection) = name.strip_prefix(hub::HEADER) {
             let selection = hub::Selection::from_header(selection)?;
             hub::serve(Arc::clone(&d), selection, reader, writer);
@@ -547,13 +719,15 @@ fn handle(conn: UnixStream, d: Arc<Daemon>) {
             served: Mutex::new(None),
             closed: AtomicBool::new(false),
             generation: AtomicU64::new(0),
+            keep_until: Mutex::new(None),
+            list_ids: Mutex::new(HashSet::new()),
         });
         {
             let s = Arc::clone(&session);
             thread::spawn(move || s.watch());
         }
-        let weak = Arc::downgrade(&session);
-        let reg = d.register(Box::new(move || weak.upgrade().map(|s| s.status()).unwrap_or(Value::Null)));
+        let weak: Weak<dyn Control> = Arc::downgrade(&session) as Weak<dyn Control>;
+        let reg = d.register(weak);
         session.run(reader);
         d.unregister(reg);
         session.closed.store(true, Ordering::SeqCst);

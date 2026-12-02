@@ -512,3 +512,107 @@ fn warmup_fills_the_cache_before_any_client() {
     assert_eq!(w.starts(), 1, "the client was served from the warmed cache");
     c.close();
 }
+
+// ---------------------------------------------------------------------------
+// lifetime tool and keep/stop
+
+fn call_lifetime(c: &mut Client, id: u64, args: Value) -> (String, bool) {
+    let r = c.request(id, "tools/call", json!({"name": "mcp_lazy_lifetime", "arguments": args}));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    (text, r["result"]["isError"] == true)
+}
+
+#[test]
+fn the_lifetime_tool_extends_and_stops_a_server() {
+    let w = World::new("lifetime");
+    w.servers(json!({
+        "fake": w.fake(json!({"idle_timeout": 1, "lifetime_tool": true})),
+        "plain": w.named("plain", "x", false)
+    }));
+    let mut c = w.client("fake");
+    let init = c.init();
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("mcp_lazy_lifetime"), "{init}");
+    assert_eq!(c.tool_names(2), ["echo", "sleep", "mcp_lazy_lifetime"]);
+
+    c.request(3, "tools/call", json!({"name": "echo", "arguments": {}}));
+    assert_eq!(w.starts(), 2);
+    // While live, the real server's own tools/list also gets the tool.
+    assert_eq!(c.tool_names(4), ["echo", "sleep", "mcp_lazy_lifetime"]);
+
+    let (text, err) = call_lifetime(&mut c, 5, json!({"action": "extend", "minutes": 1}));
+    assert!(!err && text.contains("kept up"), "{text}");
+    thread::sleep(Duration::from_millis(2500));
+    assert!(!w.log().contains("after 1s idle"), "the extension should hold off the idle stop: {}", w.log());
+    let (text, _) = call_lifetime(&mut c, 6, json!({"action": "status"}));
+    assert!(text.contains("is running"), "{text}");
+
+    let (text, err) = call_lifetime(&mut c, 7, json!({"action": "stop"}));
+    assert!(!err && text.contains("stopped"), "{text}");
+    assert!(w.log().contains("stopping the real server on request"));
+    let (text, _) = call_lifetime(&mut c, 8, json!({"action": "status"}));
+    assert!(text.contains("not running"), "{text}");
+    c.request(9, "tools/call", json!({"name": "echo", "arguments": {}}));
+    assert_eq!(w.starts(), 3, "the next call started it again");
+
+    let (text, err) = call_lifetime(&mut c, 10, json!({"action": "extend", "minutes": 9999}));
+    assert!(err && text.contains("between 1 and 240"), "{text}");
+
+    // Off by default.
+    let mut p = w.client("plain");
+    p.init();
+    assert_eq!(p.tool_names(2), ["x"]);
+    c.close();
+    p.close();
+}
+
+#[test]
+fn the_hub_offers_one_lifetime_tool_for_the_servers_that_enable_it() {
+    let w = World::new("hublife");
+    let mut one = w.named("one", "a", false);
+    one["lifetime_tool"] = json!(true);
+    w.servers(json!({"one": one, "two": w.named("two", "b", false)}));
+    let mut h = w.hub(&[]);
+    let init = h.init();
+    assert!(
+        init["result"]["instructions"].as_str().unwrap().contains("For one, use the `mcp_lazy_lifetime`"),
+        "{init}"
+    );
+    let r = h.request(2, "tools/list", json!({}));
+    let tool = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "mcp_lazy_lifetime").cloned();
+    let tool = tool.expect("the hub lists the lifetime tool");
+    assert_eq!(tool["inputSchema"]["properties"]["server"]["enum"], json!(["one"]));
+
+    let (text, err) = call_lifetime(&mut h, 3, json!({"server": "two", "action": "status"}));
+    assert!(err && text.contains("must be one of: one"), "{text}");
+    let (text, err) = call_lifetime(&mut h, 4, json!({"server": "one", "action": "extend", "minutes": 5}));
+    assert!(!err && text.contains("kept up"), "{text}");
+    h.close();
+}
+
+#[test]
+fn keep_and_stop_from_the_terminal() {
+    let w = World::new("keepstop");
+    w.servers(json!({"fake": w.fake(json!({"idle_timeout": 1}))}));
+    let mut c = w.client("fake");
+    c.init();
+    c.request(2, "tools/call", json!({"name": "echo", "arguments": {}}));
+
+    let out = w.command_with(&["keep", "fake", "2m"]).stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    thread::sleep(Duration::from_millis(2500));
+    let state = |w: &World| {
+        let out = w.command_with(&["status", "--json"]).stdin(Stdio::null()).output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["sessions"][0]["state"].as_str().unwrap_or_default().to_string()
+    };
+    assert_eq!(state(&w), "running", "kept past its 1s idle timeout");
+
+    let out = w.command_with(&["stop", "fake"]).stdin(Stdio::null()).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("stopped"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(state(&w), "sleeping");
+
+    let none = w.command_with(&["stop", "nobody"]).stdin(Stdio::null()).output().unwrap();
+    assert!(!none.status.success());
+    assert!(String::from_utf8_lossy(&none.stderr).contains("no open session uses"));
+    c.close();
+}

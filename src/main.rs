@@ -6,6 +6,7 @@ mod connect;
 mod daemon;
 mod hub;
 mod import;
+mod lifetime;
 mod log;
 mod paths;
 mod server;
@@ -28,6 +29,8 @@ USAGE:
         [--write] [--only a,b] [--except a,b] [--file PATH]
                               (shows what it would do unless --write)
   mcp-lazy status [--json]    which servers are running, their memory and idle time
+  mcp-lazy keep NAME DURATION keep NAME running at least that long (90m, 2h; off)
+  mcp-lazy stop NAME          stop NAME now in every session (unsaved state is lost)
   mcp-lazy warmup [--force] [NAME...]
                               fill the cache now, so first sessions start faster
   mcp-lazy daemon             the shared daemon (started by `connect` when needed)
@@ -35,7 +38,7 @@ USAGE:
 
 Servers are defined in $XDG_CONFIG_HOME/mcp-lazy/servers.json:
   { \"name\": { \"command\": \"...\", \"args\": [], \"env\": {}, \"cwd\": null,
-               \"key_files\": [], \"idle_timeout\": 1800 } }
+               \"key_files\": [], \"idle_timeout\": 1800, \"lifetime_tool\": false } }
 Strings may use ${VAR} (environment) and {file:PATH} (a file's contents).
 ";
 
@@ -47,6 +50,7 @@ fn main() -> ExitCode {
         Some("hub") => hub::run(&args[1..]),
         Some("status") => cli::status(&args[1..]),
         Some("warmup") => cli::warmup(&args[1..]),
+        Some(cmd @ ("keep" | "stop")) => cli::lifetime(cmd, &args[1..]),
         Some("daemon") if args.len() == 1 => daemon::run(),
         Some("import") => import::run(&args[1..]),
         Some("--version" | "-V") => {
