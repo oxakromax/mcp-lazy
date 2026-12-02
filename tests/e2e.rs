@@ -300,6 +300,44 @@ fn idle_servers_stop_and_restart_but_long_calls_are_not_cut() {
     c.close();
 }
 
+/// Whether process `pid` still runs (a zombie waiting to be reaped does not count).
+fn alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let out = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        out.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    }
+    #[cfg(windows)]
+    {
+        let out =
+            Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    }
+}
+
+#[test]
+fn closing_the_client_stops_its_server_and_the_processes_it_started() {
+    let w = World::new("teardown");
+    let children = w.root.join("children");
+    // Like `npx` -> `node`: the server starts a child, and neither leaves when
+    // stdin closes.
+    w.servers(json!({"fake": w.fake(json!({"args": ["--child", children, "--ignore-eof"]}))}));
+    let mut c = w.client("fake");
+    c.init();
+    let text = c.call_text(2, "echo");
+    let server: u32 = text.split_whitespace().next().unwrap().trim_start_matches("pid=").parse().unwrap();
+    let mut pids: Vec<u32> =
+        fs::read_to_string(&children).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
+    assert_eq!(pids.len(), 2, "one child from the probe, one from the session");
+    pids.push(server);
+    assert!(alive(server), "the server runs while the client is open");
+    c.close();
+    let gone = wait_until(Duration::from_secs(15), || pids.iter().all(|p| !alive(*p)));
+    let left: Vec<u32> = pids.iter().copied().filter(|p| alive(*p)).collect();
+    assert!(gone, "still running after the client left: {left:?}\n{}", w.log());
+}
+
 #[test]
 fn an_updated_server_is_announced_with_list_changed() {
     let w = World::new("update");

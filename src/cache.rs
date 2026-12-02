@@ -67,16 +67,14 @@ fn probe(name: &str, spec: &Spec, init_params: &Value) -> Result<Value, String> 
     let (mut srv, mut out) = server::spawn(name, spec)
         .map_err(|e| server::explain(&format!("cannot start `{}`: {e}", spec.command), &[]))?;
     let (done, watchdog) = mpsc::channel::<()>();
-    let child = srv.killer();
+    let kill = srv.killer();
     let timed_out = Arc::new(AtomicBool::new(false));
     {
         let timed_out = Arc::clone(&timed_out);
         thread::spawn(move || {
             if let Err(RecvTimeoutError::Timeout) = watchdog.recv_timeout(PROBE_TIMEOUT) {
                 timed_out.store(true, Ordering::SeqCst);
-                if let Ok(mut c) = child.lock() {
-                    let _ = c.kill();
-                }
+                kill();
             }
         });
     }

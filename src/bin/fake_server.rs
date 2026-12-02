@@ -1,19 +1,28 @@
 //! A tiny MCP server for the integration tests (built with `--features test-support`).
 //!
-//! `mcp-lazy-fake-server [--tools a,b] [--name N] [--extras] [--crash MSG]`. Each start
+//! `mcp-lazy-fake-server [--tools a,b] [--name N] [--extras] [--crash MSG] [--child FILE] [--ignore-eof]`. Each start
 //! appends a line to the file named by FAKE_MCP_MARKER, so tests can count how
 //! often it really started.
 //! Tools: any listed name answers `pid=<pid> server=<N> tool=<name>`; `sleep`
 //! waits `ms` first; `link` also returns a resource link to `fake://N/doc`.
 //! `--extras` adds a `greet` prompt, the resource `fake://N/doc` and the
 //! template `fake://N/item/{id}`. `--crash MSG` writes MSG to stderr and exits.
+//! `--child FILE` starts a child process that only sleeps (like the `node` that
+//! `npx` starts) and appends its pid to FILE. `--ignore-eof` keeps running after
+//! stdin closes, like a server that does not notice its client left.
 
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
+use std::process::{Command, Stdio};
 use std::{env, fs, thread, time::Duration};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.iter().any(|a| a == "--linger") {
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
     let tools: Vec<String> = args
         .iter()
         .position(|a| a == "--tools")
@@ -32,6 +41,15 @@ fn main() {
         eprintln!("{msg}");
         std::process::exit(1);
     }
+    if let Some(file) = args.iter().position(|a| a == "--child").and_then(|i| args.get(i + 1)) {
+        let exe = env::current_exe().expect("current_exe");
+        // Never waited for: the test checks that mcp-lazy ends it.
+        #[allow(clippy::zombie_processes)]
+        let child = Command::new(exe).arg("--linger").stdin(Stdio::null()).spawn().expect("child");
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(file).expect("child pid file");
+        writeln!(f, "{}", child.id()).expect("child pid file");
+    }
+    let ignore_eof = args.iter().any(|a| a == "--ignore-eof");
     let stdin = io::stdin();
     let mut out = io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -88,5 +106,10 @@ fn main() {
         };
         writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": result})).ok();
         out.flush().ok();
+    }
+    if ignore_eof {
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
     }
 }
