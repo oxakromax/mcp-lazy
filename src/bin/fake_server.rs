@@ -1,8 +1,12 @@
 //! A tiny MCP server for the integration tests (built with `--features test-support`).
 //!
-//! `mcp-lazy-fake-server [--tools a,b]`. Each start appends a line to the file
-//! named by FAKE_MCP_MARKER, so tests can count how often it really started.
-//! Tools: any listed name echoes `pid=<pid>`; `sleep` waits `ms` first.
+//! `mcp-lazy-fake-server [--tools a,b] [--name N] [--extras]`. Each start
+//! appends a line to the file named by FAKE_MCP_MARKER, so tests can count how
+//! often it really started.
+//! Tools: any listed name answers `pid=<pid> server=<N> tool=<name>`; `sleep`
+//! waits `ms` first; `link` also returns a resource link to `fake://N/doc`.
+//! `--extras` adds a `greet` prompt, the resource `fake://N/doc` and the
+//! template `fake://N/item/{id}`.
 
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -16,6 +20,10 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .map(|s| s.split(',').map(String::from).collect())
         .unwrap_or_else(|| vec!["echo".into(), "sleep".into()]);
+    let me = args.iter().position(|a| a == "--name").and_then(|i| args.get(i + 1)).cloned();
+    let extras = args.iter().any(|a| a == "--extras");
+    let label = me.clone().unwrap_or_else(|| "fake".into());
+    let doc = format!("fake://{label}/doc");
     if let Some(marker) = env::var_os("FAKE_MCP_MARKER") {
         let mut f = fs::OpenOptions::new().create(true).append(true).open(marker).expect("marker");
         writeln!(f, "start {}", std::process::id()).expect("marker");
@@ -27,12 +35,32 @@ fn main() {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
         let Some(id) = msg.get("id").cloned() else { continue };
         let result = match msg.get("method").and_then(Value::as_str).unwrap_or("") {
-            "initialize" => json!({
-                "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "fake", "version": "1"},
-                "instructions": "fake server"
-            }),
+            "initialize" => {
+                let caps = if extras {
+                    json!({"tools": {}, "prompts": {}, "resources": {}})
+                } else {
+                    json!({"tools": {}})
+                };
+                json!({
+                    "protocolVersion": msg.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
+                    "capabilities": caps,
+                    "serverInfo": {"name": "fake", "version": "1"},
+                    "instructions": match &me { Some(n) => format!("fake server {n}"), None => "fake server".into() }
+                })
+            }
+            "prompts/list" => json!({"prompts": [{"name": "greet", "description": "test prompt"}]}),
+            "prompts/get" => json!({"messages": [
+                {"role": "user", "content": {"type": "text", "text": format!("hello from {label}")}},
+                {"role": "user", "content": {"type": "resource_link", "uri": doc, "name": "doc"}}
+            ]}),
+            "resources/list" => json!({"resources": [{"uri": doc, "name": "doc"}]}),
+            "resources/templates/list" => json!({"resourceTemplates": [
+                {"uriTemplate": format!("fake://{label}/item/{{id}}"), "name": "item"}
+            ]}),
+            "resources/read" => {
+                let uri = msg.pointer("/params/uri").and_then(Value::as_str).unwrap_or("");
+                json!({"contents": [{"uri": uri, "text": format!("read {uri}")}]})
+            }
             "tools/list" => json!({"tools": tools.iter().map(|t| json!({
                 "name": t, "description": "test tool", "inputSchema": {"type": "object"}
             })).collect::<Vec<_>>()}),
@@ -42,7 +70,12 @@ fn main() {
                     let ms = msg.pointer("/params/arguments/ms").and_then(Value::as_u64).unwrap_or(0);
                     thread::sleep(Duration::from_millis(ms));
                 }
-                json!({"content": [{"type": "text", "text": format!("pid={}", std::process::id())}]})
+                let text = format!("pid={} server={label} tool={name}", std::process::id());
+                let mut content = vec![json!({"type": "text", "text": text})];
+                if name == "link" {
+                    content.push(json!({"type": "resource_link", "uri": doc, "name": "doc"}));
+                }
+                json!({ "content": content })
             }
             "ping" => json!({}),
             other => {

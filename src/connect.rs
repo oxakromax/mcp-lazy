@@ -55,11 +55,17 @@ fn connect(paths: &Paths) -> Result<UnixStream, String> {
 }
 
 pub fn run(name: &str) -> Result<(), String> {
+    run_with(&format!("{name}\n"), name)
+}
+
+/// Join stdin/stdout to the daemon after sending `header` (one line naming
+/// what this connection is for). `label` names it in error messages.
+pub fn run_with(header: &str, label: &str) -> Result<(), String> {
     let paths = Paths::new()?;
     let sock = connect(&paths)?;
     let mut to_daemon = sock.try_clone().map_err(|e| e.to_string())?;
     to_daemon
-        .write_all(format!("{name}\n").as_bytes())
+        .write_all(header.as_bytes())
         .map_err(|e| format!("the daemon closed the connection: {e}"))?;
 
     // client -> daemon; end of stdin becomes a write shutdown.
@@ -96,7 +102,7 @@ pub fn run(name: &str) -> Result<(), String> {
         }
     }
     if received == 0 {
-        return Err(format!("the daemon closed the connection for {name:?}; see {}", paths.log.display()));
+        return Err(format!("the daemon closed the connection for {label:?}; see {}", paths.log.display()));
     }
     Ok(())
 }

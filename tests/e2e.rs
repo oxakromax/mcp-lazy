@@ -47,9 +47,26 @@ impl World {
         fs::read_to_string(&self.marker).map(|s| s.lines().count()).unwrap_or(0)
     }
 
+    /// A fake server that names itself `name` and counts its starts in its own file.
+    fn named(&self, name: &str, tools: &str, extras: bool) -> Value {
+        let mut args = vec!["--name", name, "--tools", tools];
+        if extras {
+            args.push("--extras");
+        }
+        json!({"command": FAKE, "args": args, "env": {"FAKE_MCP_MARKER": self.root.join(format!("starts-{name}"))}})
+    }
+
+    fn starts_of(&self, name: &str) -> usize {
+        fs::read_to_string(self.root.join(format!("starts-{name}"))).map(|s| s.lines().count()).unwrap_or(0)
+    }
+
     fn command(&self, name: &str) -> Command {
+        self.command_with(&["connect", name])
+    }
+
+    fn command_with(&self, args: &[&str]) -> Command {
         let mut c = Command::new(LAZY);
-        c.args(["connect", name])
+        c.args(args)
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
@@ -62,7 +79,17 @@ impl World {
     }
 
     fn client(&self, name: &str) -> Client {
-        let mut child = self.command(name).spawn().unwrap();
+        self.spawn(self.command(name))
+    }
+
+    fn hub(&self, args: &[&str]) -> Client {
+        let mut all = vec!["hub"];
+        all.extend_from_slice(args);
+        self.spawn(self.command_with(&all))
+    }
+
+    fn spawn(&self, mut command: Command) -> Client {
+        let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -135,6 +162,11 @@ impl Client {
     fn tool_names(&mut self, id: u64) -> Vec<String> {
         let r = self.request(id, "tools/list", json!({}));
         r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn call_text(&mut self, id: u64, tool: &str) -> String {
+        let r = self.request(id, "tools/call", json!({"name": tool, "arguments": {}}));
+        r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()
     }
 
     fn wait_note(&mut self, method: &str, within: Duration) -> bool {
@@ -238,4 +270,106 @@ fn an_unknown_server_fails_with_a_message() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("closed the connection"), "{err}");
     assert!(w.log().contains("no server named \"nope\""), "{}", w.log());
+}
+
+#[test]
+fn the_hub_routes_prefixed_tools_and_starts_each_server_on_its_first_call() {
+    let w = World::new("hub-route");
+    w.servers(json!({"a": w.named("a", "one,link", false), "b": w.named("b", "two", false)}));
+    let mut c = w.hub(&[]);
+    let init = c.init();
+    assert_eq!(init["result"]["serverInfo"]["name"], "mcp-lazy-hub");
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("## a\n\nfake server a"), "{instructions}");
+    assert!(instructions.contains("## b\n\nfake server b"), "{instructions}");
+    assert_eq!(c.tool_names(2), ["a__one", "a__link", "b__two"]);
+    assert_eq!((w.starts_of("a"), w.starts_of("b")), (1, 1), "only the probes ran");
+
+    let two = c.call_text(3, "b__two");
+    assert!(two.contains("server=b tool=two"), "{two}");
+    assert_eq!((w.starts_of("a"), w.starts_of("b")), (1, 2), "only b started");
+
+    let one = c.call_text(4, "a__one");
+    assert!(one.contains("server=a tool=one"), "{one}");
+    assert_eq!((w.starts_of("a"), w.starts_of("b")), (2, 2));
+
+    // A running server is reused.
+    assert_eq!(c.call_text(5, "b__two"), two);
+    assert_eq!(w.starts_of("b"), 2);
+
+    // Resource links in results point back through the hub.
+    let r = c.request(6, "tools/call", json!({"name": "a__link", "arguments": {}}));
+    assert_eq!(r["result"]["content"][1]["uri"], "mcp-lazy://a/fake://a/doc", "{r}");
+
+    let r = c.request(7, "tools/call", json!({"name": "zzz__one", "arguments": {}}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    c.close();
+}
+
+#[test]
+fn the_hub_prefixes_prompts_and_resources() {
+    let w = World::new("hub-extras");
+    w.servers(json!({"a": w.named("a", "one", true), "b": w.named("b", "two", false)}));
+    let mut c = w.hub(&[]);
+    c.init();
+
+    let r = c.request(2, "prompts/list", json!({}));
+    let names: Vec<&str> = r["result"]["prompts"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["a__greet"]);
+    let r = c.request(3, "resources/list", json!({}));
+    assert_eq!(r["result"]["resources"][0]["uri"], "mcp-lazy://a/fake://a/doc", "{r}");
+    let r = c.request(4, "resources/templates/list", json!({}));
+    assert_eq!(r["result"]["resourceTemplates"][0]["uriTemplate"], "mcp-lazy://a/fake://a/item/{id}", "{r}");
+    assert_eq!(w.starts_of("a"), 1, "lists come from the cache");
+
+    let r = c.request(5, "resources/read", json!({"uri": "mcp-lazy://a/fake://a/item/7"}));
+    assert_eq!(r["result"]["contents"][0]["uri"], "mcp-lazy://a/fake://a/item/7", "{r}");
+    assert_eq!(r["result"]["contents"][0]["text"], "read fake://a/item/7", "the server saw its own URI");
+    assert_eq!(w.starts_of("a"), 2);
+
+    let r = c.request(6, "prompts/get", json!({"name": "a__greet"}));
+    assert_eq!(r["result"]["messages"][0]["content"]["text"], "hello from a", "{r}");
+    assert_eq!(r["result"]["messages"][1]["content"]["uri"], "mcp-lazy://a/fake://a/doc");
+    assert_eq!(w.starts_of("b"), 1, "b never started");
+    c.close();
+}
+
+#[test]
+fn the_hub_offers_only_the_servers_asked_for() {
+    let w = World::new("hub-only");
+    w.servers(json!({
+        "a": w.named("a", "one", false),
+        "b": w.named("b", "two", false),
+        "c": w.named("c", "three", false)
+    }));
+    let mut only = w.hub(&["--only", "a,b", "--except=b"]);
+    only.init();
+    assert_eq!(only.tool_names(2), ["a__one"]);
+    only.close();
+}
+
+#[test]
+fn the_hub_announces_added_and_removed_servers() {
+    let w = World::new("hub-hot");
+    w.servers(json!({"a": w.named("a", "one", false)}));
+    let mut c = w.hub(&[]);
+    c.init();
+    assert_eq!(c.tool_names(2), ["a__one"]);
+    // a is running when b arrives: adding a server does not need it to stop.
+    assert!(c.call_text(3, "a__one").contains("server=a"));
+
+    w.servers(json!({"a": w.named("a", "one", false), "b": w.named("b", "two", false)}));
+    assert!(c.wait_note("notifications/tools/list_changed", Duration::from_secs(10)), "{}", w.log());
+    assert_eq!(c.tool_names(4), ["a__one", "b__two"]);
+    assert!(c.call_text(5, "b__two").contains("server=b tool=two"));
+
+    c.notes.clear();
+    w.servers(json!({"b": w.named("b", "two", false)}));
+    assert!(c.wait_note("notifications/tools/list_changed", Duration::from_secs(10)), "{}", w.log());
+    assert_eq!(c.tool_names(6), ["b__two"]);
+    let r = c.request(7, "tools/call", json!({"name": "a__one", "arguments": {}}));
+    assert!(r.get("error").is_some(), "{r}");
+    assert!(wait_until(Duration::from_secs(5), || w.log().contains("a: stopping the real server (no longer offered)")), "{}", w.log());
+    c.close();
 }

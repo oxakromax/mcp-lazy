@@ -154,6 +154,55 @@ args = ["connect", "filesystem"]
 Tested with Claude Code and opencode. Codex accepts the configuration; a full
 Codex session has not been tested yet.
 
+### Optional: one entry for every server (`mcp-lazy hub`)
+
+`connect` keeps each server a separate entry with its own tool names, which is
+what clients expect. Its limit is that a server added to `servers.json` only
+shows up in sessions started afterwards. If you would rather add servers without
+restarting sessions, configure a single hub entry instead (or as well):
+
+```bash
+claude mcp add --scope user hub -- mcp-lazy hub                 # every server
+claude mcp add --scope user hub -- mcp-lazy hub --only a,b      # just these
+claude mcp add --scope user hub -- mcp-lazy hub --except big    # all but these
+```
+
+(Codex: `command = "mcp-lazy"`, `args = ["hub"]`; opencode: `["mcp-lazy", "hub"]`.)
+
+The hub is one MCP server that offers the tools of all the selected servers:
+
+- **Names get a prefix.** A tool or prompt is called `SERVER__NAME`:
+  `filesystem__read_file` is `read_file` of `filesystem`. Characters other than
+  letters, digits, `_` and `-` in the server name become `_` in the prefix. The
+  client sees the hub's entry name too, e.g. `mcp__hub__filesystem__read_file`
+  in Claude Code, so long names get longer; some clients cap tool names at 64
+  characters.
+- **Resource URIs get a prefix too**: `file:///home/me/notes.md` from `filesystem`
+  becomes `mcp-lazy://filesystem/file:///home/me/notes.md`, and URI templates the same way, so
+  a filled-in template still routes to its server. `resources/read`,
+  `resources/subscribe` and completions are routed by that prefix and reach the
+  server with its own URI. URIs in answers (`resources/read` contents, resource
+  links and embedded resources in tool results and prompts,
+  `notifications/resources/updated`) are given the prefix on the way back.
+- **Instructions are merged.** The hub's `instructions` start with a paragraph
+  explaining the prefixes, followed by each server's own instructions under a
+  `## SERVER` heading, in name order. Servers without instructions get no
+  section. A client reads instructions once per session, so the instructions of
+  a server added later appear in the next session (its tools appear right away).
+- **Lazy, per server.** Lists come from the same cache as `connect`. A call
+  starts only the server it belongs to, for this session, and that server stops
+  after its own `idle_timeout`.
+- **Added, removed and updated servers** are picked up within
+  `MCP_LAZY_UPDATE_CHECK` seconds (30 by default) and announced with
+  `notifications/tools/list_changed` (and the prompts/resources equivalents). A
+  removed server that is answering a call finishes it and then stops. A running
+  server is never restarted for an update; the new version starts the next time
+  it is needed.
+- Lists are returned whole (no pagination). While a server runs, its part of a
+  list is asked from it, so servers whose tools change at run time stay correct.
+- Requests a server sends to the client (sampling, roots, elicitation) get a hub
+  id so two servers cannot clash, and the answer goes back to the right server.
+
 ## Things to know
 
 - **Stopping loses in-memory state.** When a server is stopped after
@@ -162,9 +211,14 @@ Codex session has not been tested yet.
   `initialize`. Raise `idle_timeout`, or set it to `0`, for servers where that matters.
 - **A running server is never interrupted** by an update or by the idle timer
   while a call is in flight. The new version starts the next time it is needed.
-- **Adding a new server still needs a new session.** Clients open one connection
-  per configured entry when a session starts; a proxy cannot make them open
-  another one. Updates to existing servers do not need a restart.
+- **With `connect`, adding a new server still needs a new session.** Clients open
+  one connection per configured entry when a session starts; a proxy cannot make
+  them open another one. Updates to existing servers do not need a restart. The
+  hub (above) avoids this at the cost of prefixed tool names.
+- **After upgrading mcp-lazy**, a daemon that is still running is the old
+  version until it exits (10 minutes after its last connection). Stop it
+  (`pkill -f 'mcp-lazy daemon'`) to use the new one right away; an old daemon
+  does not know `hub` and closes the connection.
 - Before the real server starts, notifications from the client (for example
   `notifications/roots/list_changed`) are dropped, and `logging/setLevel` starts it.
 - Everything runs as your user. The socket is created with mode `0600` inside
@@ -188,7 +242,10 @@ cargo test --features test-support
 
 The integration tests run the real binary against a small fake MCP server
 (`src/bin/fake_server.rs`) and cover lazy start, the shared cache, idle stop
-and restart, long calls outliving the idle timer, and update notifications.
+and restart, long calls outliving the idle timer, and update notifications; and
+for the hub: routing by prefix, each server starting on its own first call,
+prompt and resource prefixes, `--only`/`--except`, and servers added and removed
+while a session is open.
 
 ## License
 
