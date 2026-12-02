@@ -3,7 +3,8 @@
 //! Moves a client's user-level stdio servers into servers.json and points each
 //! of its entries at `mcp-lazy connect NAME`. Without --write it only shows what
 //! it would do. Clients: `claude` (~/.claude.json), `gemini`
-//! (~/.gemini/settings.json) and `opencode` (~/.config/opencode/opencode.json).
+//! (~/.gemini/settings.json), `opencode` (~/.config/opencode/opencode.json),
+//! and the editors `cursor`, `vscode`, `antigravity` and `windsurf`.
 //!
 //! The same code runs from the daemon for `auto_import` (see settings.json):
 //! quietly, keeping one rolling backup, and only writing the client's file if
@@ -22,7 +23,14 @@ pub enum Client {
     Claude,
     Gemini,
     Opencode,
+    Cursor,
+    Vscode,
+    Antigravity,
+    Windsurf,
 }
+
+/// Every client `import` and `auto-import` know, for messages.
+pub const CLIENT_NAMES: &str = "claude, gemini, opencode, cursor, vscode, antigravity or windsurf";
 
 impl Client {
     pub fn parse(s: &str) -> Option<Client> {
@@ -30,6 +38,10 @@ impl Client {
             "claude" | "claude-code" => Some(Client::Claude),
             "gemini" | "gemini-cli" => Some(Client::Gemini),
             "opencode" => Some(Client::Opencode),
+            "cursor" => Some(Client::Cursor),
+            "vscode" | "code" | "vs-code" => Some(Client::Vscode),
+            "antigravity" => Some(Client::Antigravity),
+            "windsurf" => Some(Client::Windsurf),
             _ => None,
         }
     }
@@ -39,6 +51,10 @@ impl Client {
             Client::Claude => "claude",
             Client::Gemini => "gemini",
             Client::Opencode => "opencode",
+            Client::Cursor => "cursor",
+            Client::Vscode => "vscode",
+            Client::Antigravity => "antigravity",
+            Client::Windsurf => "windsurf",
         }
     }
 
@@ -47,6 +63,10 @@ impl Client {
             Client::Claude => "Claude Code",
             Client::Gemini => "Gemini CLI",
             Client::Opencode => "opencode",
+            Client::Cursor => "Cursor",
+            Client::Vscode => "VS Code",
+            Client::Antigravity => "Antigravity",
+            Client::Windsurf => "Windsurf",
         }
     }
 
@@ -57,12 +77,32 @@ impl Client {
             Client::Claude => home.join(".claude.json"),
             Client::Gemini => home.join(".gemini/settings.json"),
             Client::Opencode => config.unwrap_or_else(|| home.join(".config")).join("opencode/opencode.json"),
+            Client::Cursor => home.join(".cursor/mcp.json"),
+            Client::Windsurf => home.join(".codeium/windsurf/mcp_config.json"),
+            Client::Antigravity => {
+                // Current releases read ~/.gemini/config/; the first ones read ~/.gemini/antigravity/.
+                let new = home.join(".gemini/config/mcp_config.json");
+                let old = home.join(".gemini/antigravity/mcp_config.json");
+                if !new.exists() && old.exists() { old } else { new }
+            }
+            Client::Vscode => {
+                // The user profile's mcp.json ("MCP: Open User Configuration").
+                let user = if cfg!(windows) {
+                    env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from).ok_or("APPDATA is not set")?
+                } else if cfg!(target_os = "macos") {
+                    home.join("Library/Application Support")
+                } else {
+                    config.unwrap_or_else(|| home.join(".config"))
+                };
+                user.join("Code/User/mcp.json")
+            }
         })
     }
 
     fn key(self) -> &'static str {
         match self {
             Client::Opencode => "mcp",
+            Client::Vscode => "servers",
             _ => "mcpServers",
         }
     }
@@ -114,6 +154,27 @@ fn braces(s: &str) -> String {
         }
     }
     out
+}
+
+/// `${env:NAME}` (Cursor, VS Code, Windsurf) becomes mcp-lazy's `${NAME}`.
+fn env_braces(s: &str) -> String {
+    s.replace("${env:", "${")
+}
+
+/// The first `${...}` in an editor's entry that only the editor can fill in
+/// (`${input:x}`, `${workspaceFolder}`, `${userHome}`, ...), if any.
+fn editor_only_variable(s: &str) -> Option<String> {
+    let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        let after = &rest[i + 2..];
+        let end = after.find('}').unwrap_or(after.len());
+        let inner = &after[..end];
+        if !inner.starts_with("env:") || inner.len() == 4 {
+            return Some(format!("${{{inner}}}"));
+        }
+        rest = &after[end..];
+    }
+    None
 }
 
 fn strings(v: Option<&Value>, fix: &dyn Fn(&str) -> String) -> Vec<Value> {
@@ -169,6 +230,36 @@ fn read_entry(client: Client, entry: &Value) -> Result<Found, String> {
             let env = obj.get("environment").or_else(|| obj.get("env"));
             Ok(Found { command: command.into(), args: rest.to_vec(), env: env_map(env, &same), cwd: None })
         }
+        Client::Cursor | Client::Vscode | Client::Antigravity | Client::Windsurf => {
+            let kind = obj.get("type").and_then(Value::as_str).unwrap_or("stdio");
+            if kind != "stdio" || ["url", "serverUrl", "httpUrl"].iter().any(|k| obj.contains_key(*k)) {
+                return Err("a remote server".into());
+            }
+            if obj.contains_key("envFile") {
+                return Err("uses `envFile`, which mcp-lazy does not read; move those variables to `env`".into());
+            }
+            let command = obj.get("command").and_then(Value::as_str).ok_or("no `command`")?;
+            let mut texts: Vec<&str> = vec![command];
+            for k in ["args", "cwd"] {
+                match obj.get(k) {
+                    Some(Value::Array(a)) => texts.extend(a.iter().filter_map(Value::as_str)),
+                    Some(Value::String(s)) => texts.push(s),
+                    _ => {}
+                }
+            }
+            texts.extend(
+                obj.get("env").and_then(Value::as_object).into_iter().flatten().filter_map(|(_, v)| v.as_str()),
+            );
+            if let Some(var) = texts.iter().find_map(|t| editor_only_variable(t)) {
+                return Err(format!("uses {var}, which only the editor can fill in"));
+            }
+            Ok(Found {
+                command: env_braces(command),
+                args: strings(obj.get("args"), &env_braces),
+                env: env_map(obj.get("env"), &env_braces),
+                cwd: obj.get("cwd").and_then(Value::as_str).map(|c| json!(env_braces(c))),
+            })
+        }
     }
 }
 
@@ -176,7 +267,7 @@ fn read_entry(client: Client, entry: &Value) -> Result<Found, String> {
 fn rewrite(client: Client, entry: &mut Value, exe: &str, name: &str) {
     match client {
         Client::Claude => *entry = json!({"type": "stdio", "command": exe, "args": ["connect", name], "env": {}}),
-        Client::Gemini => {
+        Client::Gemini | Client::Cursor | Client::Vscode | Client::Antigravity | Client::Windsurf => {
             if let Some(o) = entry.as_object_mut() {
                 o.insert("command".into(), json!(exe));
                 o.insert("args".into(), json!(["connect", name]));
@@ -204,7 +295,15 @@ fn is_mcp_lazy(entry: &Value, client: Client, exe: &str) -> bool {
 
 fn read_json(path: &Path) -> Result<Value, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    serde_json::from_str(&text).map_err(|e| {
+        let hint = if text.contains("//") || text.contains("/*") || e.to_string().contains("trailing comma") {
+            "\n  It looks like JSON with comments or trailing commas, which mcp-lazy cannot rewrite without \
+             losing them.\n  Remove them, or point the entries at mcp-lazy by hand (see the README)."
+        } else {
+            ""
+        };
+        format!("{}: {e}{hint}", path.display())
+    })
 }
 
 pub fn write_json(path: &Path, v: &Value) -> Result<(), String> {
@@ -352,7 +451,8 @@ fn list(arg: Option<&String>) -> Option<Vec<String>> {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let usage = "usage: mcp-lazy import claude|gemini|opencode [--write] [--only a,b] [--except a,b] [--file PATH]";
+    let usage = "usage: mcp-lazy import claude|gemini|opencode|cursor|vscode|antigravity|windsurf \
+                 [--write] [--only a,b] [--except a,b] [--file PATH]";
     let client = args.first().and_then(|c| Client::parse(c)).ok_or(usage)?;
     let mut opts = Options { write: false, only: None, except: Vec::new(), file: None, quiet: false };
     let mut it = args[1..].iter();
@@ -401,7 +501,7 @@ pub fn auto_import_cmd(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         let s = load_settings(&paths);
         if s.auto_import.is_empty() {
-            println!("Auto-import is off. Turn it on with: mcp-lazy auto-import claude [gemini opencode]");
+            println!("Auto-import is off. Turn it on with: mcp-lazy auto-import claude [cursor vscode ...]");
         } else {
             let names: Vec<&str> = s.auto_import.iter().map(|c| c.name()).collect();
             println!("Auto-import is on for: {}", names.join(", "));
@@ -425,7 +525,7 @@ pub fn auto_import_cmd(args: &[String]) -> Result<(), String> {
             except = list(it.next());
             continue;
         }
-        let c = Client::parse(a).ok_or_else(|| format!("unknown client {a:?}: use claude, gemini or opencode"))?;
+        let c = Client::parse(a).ok_or_else(|| format!("unknown client {a:?}: use {CLIENT_NAMES}"))?;
         if !clients.contains(&c) {
             clients.push(c);
         }
@@ -494,5 +594,35 @@ mod tests {
         rewrite(Client::Opencode, &mut o, "/bin/mcp-lazy", "x");
         assert_eq!(o, json!({"type": "local", "command": ["/bin/mcp-lazy", "connect", "x"], "enabled": true}));
         assert!(is_mcp_lazy(&o, Client::Opencode, "/other/path"));
+    }
+
+    #[test]
+    fn editor_entries() {
+        let v = read_entry(
+            Client::Vscode,
+            &json!({"type": "stdio", "command": "npx", "args": ["-y", "s"], "env": {"T": "${env:GH_TOKEN}"}}),
+        )
+        .unwrap();
+        assert_eq!(v.env["T"], "${GH_TOKEN}");
+        assert!(read_entry(Client::Vscode, &json!({"type": "http", "url": "https://x"})).is_err());
+        let e = read_entry(Client::Vscode, &json!({"type": "stdio", "command": "s", "env": {"K": "${input:key}"}}));
+        assert!(e.err().unwrap().contains("${input:key}"));
+        assert!(read_entry(Client::Cursor, &json!({"command": "s", "args": ["${workspaceFolder}"]})).is_err());
+        assert!(read_entry(Client::Cursor, &json!({"command": "s", "envFile": ".env"})).is_err());
+        assert!(read_entry(Client::Windsurf, &json!({"serverUrl": "https://x"})).is_err());
+        let a = read_entry(Client::Antigravity, &json!({"command": "s", "cwd": "/w", "disabledTools": []})).unwrap();
+        assert_eq!(a.cwd, Some(json!("/w")));
+
+        let mut w = json!({"command": "s", "args": [], "env": {"K": "v"}, "disabled": false, "disabledTools": ["x"]});
+        rewrite(Client::Windsurf, &mut w, "/bin/mcp-lazy", "s");
+        assert_eq!(
+            w,
+            json!({"command": "/bin/mcp-lazy", "args": ["connect", "s"], "disabled": false, "disabledTools": ["x"]})
+        );
+        let mut v = json!({"type": "stdio", "command": "s", "cwd": "/w"});
+        rewrite(Client::Vscode, &mut v, "/bin/mcp-lazy", "s");
+        assert_eq!(v, json!({"type": "stdio", "command": "/bin/mcp-lazy", "args": ["connect", "s"]}));
+        assert_eq!(editor_only_variable("${env:A} and ${userHome}/x"), Some("${userHome}".into()));
+        assert_eq!(editor_only_variable("plain ${env:A}"), None);
     }
 }

@@ -1071,6 +1071,57 @@ fn import_from_gemini_and_opencode() {
 }
 
 #[test]
+fn import_from_editors() {
+    let w = World::new("editors");
+    w.servers(json!({}));
+    // Cursor, Windsurf and Antigravity share Claude Code's `mcpServers` format.
+    let cursor = w.root.join("cursor-mcp.json");
+    fs::write(
+        &cursor,
+        json!({"mcpServers": {
+            "cu": {"command": FAKE, "args": ["--tools", "c"], "env": {"T": "${env:MY_TOKEN}"}},
+            "ws": {"command": FAKE, "args": ["${workspaceFolder}"]},
+            "remote": {"url": "https://example.com/mcp"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let out = w.command_with(&["import", "cursor", "--write", "--file", cursor.to_str().unwrap()]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("move  cu") && text.contains("skip  ws"), "{text}");
+    let doc = read(&cursor);
+    assert_eq!(doc["mcpServers"]["cu"], json!({"command": LAZY, "args": ["connect", "cu"]}));
+    assert_eq!(doc["mcpServers"]["ws"]["args"], json!(["${workspaceFolder}"]), "left alone");
+    assert_eq!(read(&w.root.join("config/mcp-lazy/servers.json"))["cu"]["env"]["T"], "${MY_TOKEN}");
+
+    // VS Code: `servers`, with `type`.
+    let vscode = w.root.join("vscode-mcp.json");
+    fs::write(
+        &vscode,
+        json!({"servers": {"vs": {"type": "stdio", "command": FAKE, "args": ["--tools", "v"]}}, "inputs": []})
+            .to_string(),
+    )
+    .unwrap();
+    let out = w.command_with(&["import", "vscode", "--write", "--file", vscode.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let doc = read(&vscode);
+    assert_eq!(doc["servers"]["vs"], json!({"type": "stdio", "command": LAZY, "args": ["connect", "vs"]}));
+    assert_eq!(doc["inputs"], json!([]));
+    let mut c = w.client("vs");
+    c.init();
+    assert_eq!(c.tool_names(2), ["v"]);
+    c.close();
+
+    // A file with comments is refused with a hint, and left as it was.
+    let commented = "{\n  // mine\n  \"servers\": {}\n}\n";
+    fs::write(&vscode, commented).unwrap();
+    let out = w.command_with(&["import", "vscode", "--file", vscode.to_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("comments"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read_to_string(&vscode).unwrap(), commented);
+}
+
+#[test]
 fn auto_import_moves_a_server_added_while_the_daemon_runs() {
     let w = World::new("autoimport");
     w.servers(json!({"fake": w.fake(json!({}))}));
