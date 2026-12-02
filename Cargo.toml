@@ -1,6 +1,6 @@
 [package]
 name = "mcp-lazy"
-version = "0.2.0-rc.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Start stdio MCP servers only when a tool is actually called"
