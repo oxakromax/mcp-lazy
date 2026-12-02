@@ -12,7 +12,7 @@
 <p align="center">
   <a href="#license"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue"></a>
   <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-1.89%2B-orange">
-  <img alt="Works with Claude Code, Codex, opencode and Gemini CLI" src="https://img.shields.io/badge/clients-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20opencode%20%C2%B7%20Gemini%20CLI-5eead4">
+  <img alt="Works with Claude Code, Codex, Gemini CLI, opencode, Cursor, VS Code, Antigravity and Windsurf" src="https://img.shields.io/badge/clients-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Gemini%20CLI%20%C2%B7%20opencode%20%C2%B7%20Cursor%20%C2%B7%20VS%20Code%20%C2%B7%20Antigravity%20%C2%B7%20Windsurf-5eead4">
 </p>
 
 ---
@@ -43,11 +43,12 @@ mcp-lazy import claude --write    # moves them (backs up ~/.claude.json first)
 mcp-lazy auto-import claude       # optional: also move servers you add later
 ```
 
-`gemini` and `opencode` work the same way in place of `claude`.
+`gemini`, `opencode`, `cursor`, `vscode`, `antigravity` and `windsurf` work the
+same way in place of `claude`.
 
-Restart your Claude Code sessions. Your servers keep their names and tools; they
-just don't run until you use them. For Codex, opencode or by hand, see
-[Point your client at it](#2-point-your-client-at-it).
+Restart your sessions (in an editor: reload the window). Your servers keep their
+names and tools; they just don't run until you use them. For Codex, Zed, Cline or
+by hand, see [Point your client at it](#2-point-your-client-at-it).
 
 **Just one server, no config file?** Put `mcp-lazy run --` in front of its command
 in any client:
@@ -277,11 +278,24 @@ JSON paths.
 | `claude` | `~/.claude.json` (`mcpServers`) |
 | `gemini` | `~/.gemini/settings.json` (`mcpServers`) |
 | `opencode` | `~/.config/opencode/opencode.json` (`mcp`) |
+| `cursor` | `~/.cursor/mcp.json` (`mcpServers`) |
+| `vscode` | the user profile's `mcp.json` (`servers`): `~/.config/Code/User/mcp.json` on Linux, `~/Library/Application Support/Code/User/mcp.json` on macOS, `%APPDATA%\Code\User\mcp.json` on Windows |
+| `antigravity` | `~/.gemini/config/mcp_config.json` (`mcpServers`; `~/.gemini/antigravity/mcp_config.json` if only that one exists) |
+| `windsurf` | `~/.codeium/windsurf/mcp_config.json` (`mcpServers`) |
 
-`--file PATH` picks another file (a project's `.gemini/settings.json`, say).
+`--file PATH` picks another file: a project's `.cursor/mcp.json`,
+`.vscode/mcp.json` or `.gemini/settings.json`, VS Code Insiders'
+`Code - Insiders/User/mcp.json`, and so on. Any other client that keeps its
+servers under `mcpServers` with `command`, `args` and `env` (Claude Desktop's
+`claude_desktop_config.json`, Cline's `cline_mcp_settings.json`, Kiro's
+`~/.kiro/settings/mcp.json`, ...) can be imported with `import cursor --file PATH`.
 `--only a,b` and `--except a,b` pick servers. Remote (http/sse) and disabled
 servers are left alone, and so are the client's own per-server settings (Gemini's
-`trust` and `timeout`, opencode's `enabled`). Gemini's `$VAR` becomes `${VAR}`. A
+`trust` and `timeout`, opencode's `enabled`, `disabledTools`, `autoApprove`, ...).
+Gemini's `$VAR` and the editors' `${env:VAR}` become `${VAR}`. An editor entry that
+uses a variable only the editor can fill in (`${input:...}`, `${workspaceFolder}`,
+`${userHome}`) or an `envFile` is skipped and says why. A file with comments or
+trailing commas is not touched: mcp-lazy would lose them when it rewrites it. A
 server that is already in `servers.json` with the same command is just linked, so
 two clients can share one entry. Key order and everything else in the file stay
 as they were; a timestamped backup is kept next to it. Restart the client's
@@ -357,12 +371,75 @@ args = ["connect", "filesystem"]
 ```
 </details>
 
+<details>
+<summary><b>Cursor</b> (<code>~/.cursor/mcp.json</code>), <b>Windsurf</b> (<code>~/.codeium/windsurf/mcp_config.json</code>), <b>Antigravity</b> (<code>~/.gemini/config/mcp_config.json</code>), Claude Desktop, Cline, Kiro</summary>
+
+```json
+{
+  "mcpServers": {
+    "filesystem": { "command": "/home/me/.local/bin/mcp-lazy", "args": ["connect", "filesystem"] }
+  }
+}
+```
+</details>
+
+<details>
+<summary><b>VS Code</b> (user <code>mcp.json</code>, or <code>.vscode/mcp.json</code>)</summary>
+
+```json
+{
+  "servers": {
+    "filesystem": { "type": "stdio", "command": "/home/me/.local/bin/mcp-lazy", "args": ["connect", "filesystem"] }
+  }
+}
+```
+
+or from a terminal:
+`code --add-mcp '{"name":"filesystem","type":"stdio","command":"/home/me/.local/bin/mcp-lazy","args":["connect","filesystem"]}'`
+</details>
+
+<details>
+<summary><b>Zed</b> (<code>~/.config/zed/settings.json</code>)</summary>
+
+```json
+{
+  "context_servers": {
+    "filesystem": { "command": "/home/me/.local/bin/mcp-lazy", "args": ["connect", "filesystem"] }
+  }
+}
+```
+Zed's settings file allows comments, so `import` does not edit it.
+</details>
+
+**In editors, give the full path to `mcp-lazy`** (`which mcp-lazy`, or
+`%LOCALAPPDATA%\Programs\mcp-lazy\mcp-lazy.exe` on Windows). An editor started
+from the dock or the start menu does not read your shell's profile, so
+`~/.local/bin` is often not on its `PATH`. `import` writes the full path for you.
+For the same reason, `${VAR}` in `servers.json` sees the environment of whichever
+client started the daemon; in an editor prefer `{file:...}` for secrets.
+
 | client | `connect` | `hub` |
 |---|---|---|
 | Claude Code | tested | tested, including a server added mid-session |
 | opencode | tested | not tested yet |
 | Codex | configuration accepted; session not tested yet | not tested yet |
 | Gemini CLI | `import gemini` tested on sample settings; session not tested yet | not tested yet |
+| Cursor, VS Code, Antigravity, Windsurf | `import` tested on sample files; session not tested yet | not tested yet |
+
+### Editors (Cursor, VS Code, Antigravity, Windsurf, Zed)
+
+- **`connect` is the better fit.** Editors let you turn single servers on and
+  off in their MCP panel, which works per `connect` entry but not inside the hub.
+  Cursor also caps server name plus tool name at 60 characters, and the hub's
+  `SERVER__` prefix eats into that.
+- **The hub only adds servers live if the editor acts on
+  `notifications/tools/list_changed`.** Cursor's CLI is reported not to; for the
+  others it has not been checked. Without it, a server added to `servers.json`
+  shows up after you refresh the hub in the MCP panel or reload the window.
+- **Tool limits.** Several editors limit how many tools an agent sees at once
+  (and warn above it). With `connect`, each server adds the `mcp_lazy_lifetime`
+  tool; set `"lifetime_tool": false` on servers where you would rather keep that
+  slot.
 
 ## Commands
 
@@ -375,7 +452,7 @@ args = ["connect", "filesystem"]
 | `mcp-lazy keep NAME DURATION` | keeps `NAME` running for at least `DURATION` (`90m`, `2h`, at most `4h`; `off` clears) in every open session |
 | `mcp-lazy stop NAME` | stops `NAME` now in every open session that runs it (refused while a call is in progress) |
 | `mcp-lazy warmup [--force] [NAME...]` | probes servers now so the first session after an install or update does not wait; `--force` probes even when cached |
-| `mcp-lazy import claude\|gemini\|opencode [--write]` | moves a client's stdio servers to `connect` entries |
+| `mcp-lazy import CLIENT [--write]` | moves a client's stdio servers to `connect` entries (`claude`, `gemini`, `opencode`, `cursor`, `vscode`, `antigravity`, `windsurf`) |
 | `mcp-lazy auto-import [off \| CLIENT... [--except a,b]]` | keeps doing that for servers added later, while the daemon runs |
 | `mcp-lazy daemon` | the shared daemon; started for you by the other commands |
 
@@ -425,7 +502,9 @@ claude mcp add --scope user hub -- mcp-lazy hub --only a,b      # just these
 claude mcp add --scope user hub -- mcp-lazy hub --except big    # all but these
 ```
 
-(Codex: `command = "mcp-lazy"`, `args = ["hub"]`; opencode: `["mcp-lazy", "hub"]`.)
+(Codex: `command = "mcp-lazy"`, `args = ["hub"]`; opencode: `["mcp-lazy", "hub"]`;
+Cursor, Windsurf, Antigravity: `"hub": {"command": "/full/path/mcp-lazy", "args": ["hub"]}`
+under `mcpServers`; VS Code: the same under `servers`, with `"type": "stdio"`.)
 
 ## The hub in detail
 
@@ -602,7 +681,7 @@ The integration tests run the real binary against a small fake MCP server
 and restart, long calls outliving the idle timer, update notifications, `run`
 with the client's environment, secret expansion, errors from crashing or missing
 servers, `status`, `warmup`, the lifetime tool, `keep`/`stop`, importing from
-Gemini CLI and opencode, and auto-import; and, for the hub, routing by prefix, each server
+Gemini CLI, opencode, Cursor and VS Code, and auto-import; and, for the hub, routing by prefix, each server
 starting on its own first call, prompt and resource prefixes, `--only`/`--except`,
 and servers added and removed while a session is open;
 both transports, the daemon hand-over, and `mcp-lazy update` against a local fake

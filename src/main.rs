@@ -29,10 +29,11 @@ USAGE:
   mcp-lazy hub [--only a,b] [--except a,b]
                               one MCP entry for all servers, tools named
                               <server>__<tool>; picks up added servers
-  mcp-lazy import claude|gemini|opencode
-        [--write] [--only a,b] [--except a,b] [--file PATH]
+  mcp-lazy import CLIENT [--write] [--only a,b] [--except a,b] [--file PATH]
                               move a client's stdio servers to mcp-lazy
-                              (shows what it would do unless --write)
+                              (shows what it would do unless --write); CLIENT:
+                              claude gemini opencode cursor vscode antigravity
+                              windsurf
   mcp-lazy auto-import [off | CLIENT... [--except a,b]]
                               keep moving servers added to those clients later
   mcp-lazy update             install the newest release
