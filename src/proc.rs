@@ -100,3 +100,61 @@ pub fn program(cmd: &str, path: Option<&str>) -> PathBuf {
     }
     PathBuf::from(cmd)
 }
+
+/// Handle hygiene on Windows, where a new process inherits every inheritable
+/// handle of its parent, not only the three it is given as stdin/stdout/stderr,
+/// and where a process's own stdio handles are inheritable.
+///
+/// `mcp-lazy connect` starts the daemon, which lives on. If the daemon inherited
+/// the connector's stdout, the client would never see end-of-file on it once
+/// the connector exits (Node, for one, waits for that before it reports the
+/// process closed). So `connect`, `run`, `hub` and `daemon` make their own stdio
+/// non-inheritable first thing; what they start gets its stdio explicitly (the
+/// daemon a log file and NUL, servers pipes of their own). Only the handle's
+/// flag changes: nothing here waits on the pipe itself. Rust already opens
+/// everything close-on-exec on Unix, so nothing is needed there.
+pub fn handle_hygiene() {
+    #[cfg(windows)]
+    hygiene::stdio_not_inheritable();
+}
+
+/// Keep a socket handle (e.g. a `try_clone` duplicate, which std makes
+/// inheritable on Windows) out of the processes we start.
+#[cfg(windows)]
+pub fn socket_not_inheritable(s: &std::net::TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    hygiene::not_inheritable(s.as_raw_socket() as hygiene::Handle);
+}
+
+#[cfg(windows)]
+mod hygiene {
+    use std::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+    const HANDLE_FLAG_INHERIT: u32 = 0x1;
+    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE: (DWORD)-10, -11, -12.
+    const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> Handle;
+        fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
+    }
+
+    /// Clear the inherit flag. This only touches this process's handle table.
+    pub fn not_inheritable(h: Handle) {
+        // SAFETY: SetHandleInformation only changes a flag in our own handle
+        // table; for a value that is not an open handle it fails, harmlessly.
+        unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
+    }
+
+    pub fn stdio_not_inheritable() {
+        for which in STD_HANDLES {
+            // SAFETY: GetStdHandle only reads this process's standard handle slots.
+            let h = unsafe { GetStdHandle(which) };
+            if !h.is_null() && h as isize != -1 {
+                not_inheritable(h);
+            }
+        }
+    }
+}

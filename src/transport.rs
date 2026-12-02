@@ -50,7 +50,14 @@ impl Stream {
         match self {
             #[cfg(unix)]
             Stream::Unix(s) => s.try_clone().map(Stream::Unix),
-            Stream::Tcp(s) => s.try_clone().map(Stream::Tcp),
+            Stream::Tcp(s) => {
+                let c = s.try_clone()?;
+                // std makes the duplicate inheritable on Windows: keep it out of
+                // the servers the daemon starts, or they would hold the connection open.
+                #[cfg(windows)]
+                crate::proc::socket_not_inheritable(&c);
+                Ok(Stream::Tcp(c))
+            }
         }
     }
 
@@ -63,31 +70,49 @@ impl Stream {
     }
 }
 
-impl Read for Stream {
+// Through a shared reference, like `&TcpStream`, so two threads can use one
+// connection without duplicating its handle (see `connect::run_with`).
+impl Read for &Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             #[cfg(unix)]
-            Stream::Unix(s) => s.read(buf),
-            Stream::Tcp(s) => s.read(buf),
+            Stream::Unix(s) => (&*s).read(buf),
+            Stream::Tcp(s) => (&*s).read(buf),
         }
     }
 }
 
-impl Write for Stream {
+impl Write for &Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             #[cfg(unix)]
-            Stream::Unix(s) => s.write(buf),
-            Stream::Tcp(s) => s.write(buf),
+            Stream::Unix(s) => (&*s).write(buf),
+            Stream::Tcp(s) => (&*s).write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
             #[cfg(unix)]
-            Stream::Unix(s) => s.flush(),
-            Stream::Tcp(s) => s.flush(),
+            Stream::Unix(s) => (&*s).flush(),
+            Stream::Tcp(s) => (&*s).flush(),
         }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self).read(buf)
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self).flush()
     }
 }
 
