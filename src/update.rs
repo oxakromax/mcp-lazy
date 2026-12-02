@@ -179,7 +179,13 @@ pub fn fetch_release(tag: Option<&str>) -> Result<Release, String> {
         Some(t) => format!("{}/releases/tags/{t}", api_base()),
         None => format!("{}/releases/latest", api_base()),
     };
-    let body = curl(&url, None)?;
+    let body = curl(&url, None).map_err(|e| match tag {
+        None if e.contains("404") => "no release has been published yet (pre-releases are only installed \
+                                      with --version vX.Y.Z-rc.N)"
+            .to_string(),
+        Some(t) if e.contains("404") => format!("there is no release {t}"),
+        _ => e,
+    })?;
     let v: Value = serde_json::from_slice(&body).map_err(|e| format!("{url}: {e}"))?;
     let tag = v["tag_name"].as_str().ok_or_else(|| format!("{url}: no tag_name"))?.to_string();
     let version = Version::parse(&tag).ok_or_else(|| format!("release tag {tag:?} is not a version"))?;
