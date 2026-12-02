@@ -11,7 +11,14 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $repo = 'oxakromax/mcp-lazy'
-$asset = 'mcp-lazy-windows-x86_64.exe'   # also runs on ARM64 Windows, emulated
+# The machine's architecture, not this PowerShell's: an x64 PowerShell on ARM64
+# Windows runs emulated and reports AMD64 in its own environment.
+$native = $null
+try { $native = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name PROCESSOR_ARCHITECTURE).PROCESSOR_ARCHITECTURE } catch { }
+if (-not $native) { $native = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE } }
+# Best first. The x86_64 build also runs on ARM64 Windows, emulated: it is the
+# fallback for releases made before there was an ARM64 one.
+if ($native -eq 'ARM64') { $candidates = @('mcp-lazy-windows-aarch64.exe', 'mcp-lazy-windows-x86_64.exe') } else { $candidates = @('mcp-lazy-windows-x86_64.exe') }
 if ($env:MCP_LAZY_VERSION) { $base = "https://github.com/$repo/releases/download/$($env:MCP_LAZY_VERSION)" } else { $base = "https://github.com/$repo/releases/latest/download" }
 if ($env:MCP_LAZY_INSTALL_DIR) { $dir = $env:MCP_LAZY_INSTALL_DIR } else { $dir = Join-Path $env:LOCALAPPDATA 'Programs\mcp-lazy' }
 
@@ -19,14 +26,18 @@ if ($env:MCP_LAZY_INSTALL_DIR) { $dir = $env:MCP_LAZY_INSTALL_DIR } else { $dir 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("mcp-lazy-" + [Guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-    Write-Host "downloading $asset from $base"
-    Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile (Join-Path $tmp $asset)
     Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile (Join-Path $tmp 'SHA256SUMS')
-    $expected = $null
+    $sums = @{}
     foreach ($line in Get-Content (Join-Path $tmp 'SHA256SUMS')) {
         $parts = $line -split '\s+', 2
-        if ($parts.Count -eq 2 -and $parts[1].TrimStart('*') -eq $asset) { $expected = $parts[0].ToLower() }
+        if ($parts.Count -eq 2) { $sums[$parts[1].TrimStart('*')] = $parts[0].ToLower() }
     }
+    $asset = $null
+    foreach ($c in $candidates) { if ($sums.ContainsKey($c)) { $asset = $c; break } }
+    if (-not $asset) { throw "the release has no $($candidates[0])" }
+    $expected = $sums[$asset]
+    Write-Host "downloading $asset from $base"
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile (Join-Path $tmp $asset)
     $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $asset)).Hash.ToLower()
     if (-not $expected -or $expected -ne $actual) { throw "checksum mismatch for $asset (expected '$expected', got '$actual')" }
 

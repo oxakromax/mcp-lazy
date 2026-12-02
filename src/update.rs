@@ -40,20 +40,77 @@ mcp-lazy update [--check] [--version vX.Y.Z] [--force]
   --force            reinstall even when already at that version
 ";
 
-/// The release asset built for this machine.
-pub fn asset_name() -> Option<String> {
+/// The release assets that run on this machine, best first.
+///
+/// Windows on ARM runs x86_64 binaries emulated, so an x86_64 `mcp-lazy` there
+/// asks the OS for the real architecture: the next update moves it to the native
+/// build. The x86_64 build stays as a fallback for releases made before there
+/// was a Windows ARM64 one.
+pub fn asset_names() -> Vec<String> {
     let os = match env::consts::OS {
         "linux" => "linux",
         "macos" => "macos",
         "windows" => "windows",
-        _ => return None,
+        _ => return Vec::new(),
     };
-    let arch = match env::consts::ARCH {
-        "x86_64" => "x86_64",
-        "aarch64" => "aarch64",
-        _ => return None,
+    let archs: &[&str] = match (os, native_arch()) {
+        ("windows", "aarch64") => &["aarch64", "x86_64"],
+        (_, "x86_64") => &["x86_64"],
+        (_, "aarch64") => &["aarch64"],
+        _ => &[],
     };
-    Some(format!("mcp-lazy-{os}-{arch}{}", env::consts::EXE_SUFFIX))
+    archs.iter().map(|arch| format!("mcp-lazy-{os}-{arch}{}", env::consts::EXE_SUFFIX)).collect()
+}
+
+/// The machine's architecture, which differs from this build's under emulation.
+fn native_arch() -> &'static str {
+    #[cfg(windows)]
+    if win::native_is_arm64() {
+        return "aarch64";
+    }
+    env::consts::ARCH
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::{c_char, c_void};
+
+    const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
+    type IsWow64Process2 = unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+
+    /// Whether Windows itself is ARM64. `IsWow64Process2` (Windows 10 1709 and
+    /// later) is looked up at run time so the binary still starts without it.
+    pub fn native_is_arm64() -> bool {
+        let kernel32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        // SAFETY: kernel32 is loaded in every process; GetProcAddress returns null
+        // when the export is missing, and a non-null result has the documented
+        // IsWow64Process2 signature. Both out-pointers point at live locals.
+        unsafe {
+            let module = GetModuleHandleW(kernel32.as_ptr());
+            if module.is_null() {
+                return false;
+            }
+            let f = GetProcAddress(module, c"IsWow64Process2".as_ptr());
+            if f.is_null() {
+                return false;
+            }
+            let f: IsWow64Process2 = std::mem::transmute(f);
+            let (mut process, mut native) = (0u16, 0u16);
+            f(GetCurrentProcess(), &mut process, &mut native) != 0 && native == IMAGE_FILE_MACHINE_ARM64
+        }
+    }
+}
+
+/// The first of `candidates` that `SHA256SUMS` lists, with its hash.
+fn pick_asset(candidates: &[String], sums: &str) -> Option<(String, String)> {
+    candidates.iter().find_map(|name| Some((name.clone(), expected_hash(sums, name)?)))
 }
 
 /// A semantic version: `1.2.3` or `1.2.3-rc.1` (a leading `v` is ignored).
@@ -269,14 +326,15 @@ pub fn cleanup_old() {
 
 /// Download, verify and install `release` over the running executable.
 pub fn install(release: &Release) -> Result<PathBuf, String> {
-    let name = asset_name().ok_or("no release is built for this platform")?;
+    let names = asset_names();
+    let first = names.first().ok_or("no release is built for this platform")?;
     let exe = installed_exe()?;
     let dir = exe.parent().ok_or("the executable has no directory")?;
     let sums = curl(release.url("SHA256SUMS")?, None)?;
     let sig = curl(release.url("SHA256SUMS.minisig")?, None)?;
     verify_sums(&sums, &sig, &release.tag)?;
-    let want = expected_hash(&String::from_utf8_lossy(&sums), &name)
-        .ok_or_else(|| format!("SHA256SUMS has no line for {name}"))?;
+    let (name, want) = pick_asset(&names, &String::from_utf8_lossy(&sums))
+        .ok_or_else(|| format!("SHA256SUMS has no line for {first}"))?;
 
     // Next to the executable, so the final rename stays on one filesystem.
     let tmp = dir.join(format!("mcp-lazy.new{}", env::consts::EXE_SUFFIX));
@@ -479,7 +537,30 @@ mod tests {
     #[test]
     fn this_platform_has_an_asset() {
         if cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")) {
-            assert!(asset_name().unwrap().starts_with("mcp-lazy-"));
+            let names = asset_names();
+            assert!(!names.is_empty() && names.iter().all(|n| n.starts_with("mcp-lazy-")), "{names:?}");
         }
+    }
+
+    #[test]
+    fn this_build_is_a_candidate_here() {
+        // Whatever the machine, the build that is running can always replace itself.
+        if cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")) {
+            let own = format!("mcp-lazy-{}-{}{}", env::consts::OS, env::consts::ARCH, env::consts::EXE_SUFFIX);
+            assert!(asset_names().contains(&own), "{:?}", asset_names());
+        }
+    }
+
+    #[test]
+    fn picks_the_first_listed_asset() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let arm = "mcp-lazy-windows-aarch64.exe".to_string();
+        let x64 = "mcp-lazy-windows-x86_64.exe".to_string();
+        let both = format!("{a}  {x64}\n{b}  {arm}\n");
+        let old = format!("{a}  {x64}\n");
+        let candidates = [arm.clone(), x64.clone()];
+        assert_eq!(pick_asset(&candidates, &both), Some((arm, b)));
+        assert_eq!(pick_asset(&candidates, &old), Some((x64, a.clone())));
+        assert_eq!(pick_asset(&candidates, &format!("{a}  mcp-lazy-linux-x86_64\n")), None);
     }
 }

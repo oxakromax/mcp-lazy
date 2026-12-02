@@ -128,7 +128,7 @@ open session whose server is not running sees the change within 30 seconds.
 ## Install
 
 Prebuilt binaries for Linux (x86_64, aarch64; static, any distribution), macOS
-(Intel, Apple silicon) and Windows (x86_64) are on the
+(Intel, Apple silicon) and Windows (x86_64, ARM64) are on the
 [releases page](https://github.com/oxakromax/mcp-lazy/releases).
 
 **Linux and macOS** (installs to `~/.local/bin`):
@@ -144,7 +144,9 @@ to your user `PATH`):
 irm https://raw.githubusercontent.com/oxakromax/mcp-lazy/main/install.ps1 | iex
 ```
 
-Both scripts check the binary against the release's `SHA256SUMS`.
+Both scripts check the binary against the release's `SHA256SUMS` and pick the
+build for your machine's architecture; on ARM64 Windows, `mcp-lazy update` also
+moves an x86_64 install (which runs emulated) to the native build.
 `MCP_LAZY_VERSION=v0.2.0` picks a release and `MCP_LAZY_INSTALL_DIR` the folder.
 
 **By hand:** download `mcp-lazy-<os>-<arch>` and `SHA256SUMS` from a release,
