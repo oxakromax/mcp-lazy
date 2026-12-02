@@ -190,6 +190,8 @@ struct StderrTail {
 /// A running server. `stdout` is handed out separately so a pump thread can own it.
 pub struct Server {
     child: Arc<Mutex<Child>>,
+    /// The server and whatever it started.
+    group: Arc<proc::Group>,
     stdin: ChildStdin,
     stderr: Arc<StderrTail>,
 }
@@ -211,6 +213,7 @@ pub fn spawn(name: &str, spec: &Spec) -> io::Result<(Server, BufReader<ChildStdo
         cmd.current_dir(dir);
     }
     let mut child = cmd.spawn()?;
+    let group = Arc::new(proc::Group::of(&child));
     let stdin = child.stdin.take().ok_or_else(|| io::Error::other("no stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| io::Error::other("no stdout"))?;
     let stderr = child.stderr.take().ok_or_else(|| io::Error::other("no stderr"))?;
@@ -245,7 +248,7 @@ pub fn spawn(name: &str, spec: &Spec) -> io::Result<(Server, BufReader<ChildStdo
             tail.ended.notify_all();
         });
     }
-    Ok((Server { child: Arc::new(Mutex::new(child)), stdin, stderr: tail }, BufReader::new(stdout)))
+    Ok((Server { child: Arc::new(Mutex::new(child)), group, stdin, stderr: tail }, BufReader::new(stdout)))
 }
 
 pub fn encode(v: &Value) -> Vec<u8> {
@@ -264,8 +267,13 @@ impl Server {
         self.write_raw(&encode(v))
     }
 
-    pub fn killer(&self) -> Arc<Mutex<Child>> {
-        Arc::clone(&self.child)
+    /// Something that kills the server and what it started, from any thread.
+    pub fn killer(&self) -> impl FnOnce() + Send + 'static {
+        let (child, group) = (Arc::clone(&self.child), Arc::clone(&self.group));
+        move || {
+            group.kill();
+            let _ = child.lock().unwrap_or_else(|p| p.into_inner()).kill();
+        }
     }
 
     pub fn pid(&self) -> u32 {
@@ -284,25 +292,49 @@ impl Server {
         explain(what, &self.stderr_tail(Duration::from_millis(500)))
     }
 
-    /// Close stdin, give the server a few seconds to leave, then kill it.
+    /// Stop the server and everything it started: close its stdin (how MCP
+    /// asks a stdio server to leave), give it `STOP_GRACE` to go, then ask the
+    /// processes that are left to stop (SIGTERM on Unix), and after
+    /// `STOP_TERM_GRACE` kill them. A launcher such as `npx` or `uvx` may exit
+    /// while what it started lingers, so the whole group is waited for.
     pub fn finish(self) {
-        let Server { child, stdin, .. } = self;
+        let Server { child, group, stdin, .. } = self;
         drop(stdin);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let mut c = child.lock().unwrap_or_else(|p| p.into_inner());
-            match c.try_wait() {
-                Ok(Some(_)) | Err(_) => return,
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                    return;
-                }
-                Ok(None) => {}
-            }
-            drop(c);
-            thread::sleep(Duration::from_millis(50));
+        if gone(&child, &group, STOP_GRACE) {
+            return;
         }
+        group.terminate();
+        if gone(&child, &group, STOP_TERM_GRACE) {
+            return;
+        }
+        group.kill();
+        let mut c = child.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// How long a server gets to leave once its stdin is closed.
+const STOP_GRACE: Duration = Duration::from_secs(3);
+/// How long it then gets after SIGTERM, before it is killed.
+const STOP_TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// Wait up to `within` for the server to exit (reaping it) and its group to empty.
+fn gone(child: &Mutex<Child>, group: &proc::Group, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    let mut exited = false;
+    loop {
+        if !exited {
+            let mut c = child.lock().unwrap_or_else(|p| p.into_inner());
+            exited = !matches!(c.try_wait(), Ok(None));
+        }
+        if exited && !group.alive() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

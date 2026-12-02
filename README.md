@@ -494,6 +494,12 @@ that server in every open session, whether or not it has the tool, and
   `initialize`. Raise `idle_timeout`, or set it to `0`, for servers where that matters.
 - **A running server is never interrupted** by an update or by the idle timer
   while a call is in flight. A new version starts the next time it is needed.
+- **Closing a session stops its servers, and what they started.** When the
+  client exits (cleanly or not), each of its real servers gets its stdin closed
+  and 3 seconds to leave; then whatever is left of it gets SIGTERM, and 2 seconds
+  later is killed. "Whatever is left" includes the processes a launcher such as
+  `npx` or `uvx` started: on Linux and macOS the server's process group, on
+  Windows a job object. The idle timer stops a server the same way.
 - **With `connect`, a new server needs a new session.** Clients open one
   connection per configured entry when a session starts, and a proxy cannot make
   them open another. The hub avoids this at the cost of prefixed names.
