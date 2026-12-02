@@ -1,15 +1,17 @@
 //! One real MCP server process, spoken to over its stdin/stdout.
 
+use crate::log::log;
 use crate::proc;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// What a server name runs, from `servers.json`.
+/// What a server name runs, from `servers.json` (or from `mcp-lazy run`).
 #[derive(Clone, Debug)]
 pub struct Spec {
     pub command: String,
@@ -21,12 +23,89 @@ pub struct Spec {
     /// Stop the real server after this long without requests; `None` keeps it
     /// until the client disconnects.
     pub idle_timeout: Option<Duration>,
+    /// The whole environment to start from instead of the daemon's own
+    /// (`mcp-lazy run` passes the client's). Not part of the cache key.
+    pub base_env: Option<BTreeMap<String, String>>,
 }
 
 pub const DEFAULT_IDLE_SECS: u64 = 1800;
+const STDERR_LINES: usize = 20;
+const STDERR_LINE_MAX: usize = 400;
+
+/// Expand `${NAME}` (an environment variable) and `{file:PATH}` (a file's
+/// contents, without the trailing newline; `~/` means the home directory).
+/// `$${` and `{{file:` are written as `${` and `{file:` without expanding.
+pub fn expand(s: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    loop {
+        let next_var = rest.find("${");
+        let next_file = rest.find("{file:");
+        let (at, is_var) = match (next_var, next_file) {
+            (None, None) => {
+                out.push_str(rest);
+                return Ok(out);
+            }
+            (Some(v), Some(f)) if f < v => (f, false),
+            (Some(v), _) => (v, true),
+            (None, Some(f)) => (f, false),
+        };
+        // Escapes: `$${` -> `${`, `{{file:` -> `{file:`.
+        if is_var && at > 0 && rest[..at].ends_with('$') {
+            out.push_str(&rest[..at - 1]);
+            out.push_str("${");
+            rest = &rest[at + 2..];
+            continue;
+        }
+        if !is_var && at > 0 && rest[..at].ends_with('{') {
+            out.push_str(&rest[..at - 1]);
+            out.push_str("{file:");
+            rest = &rest[at + 6..];
+            continue;
+        }
+        out.push_str(&rest[..at]);
+        let body_start = at + if is_var { 2 } else { 6 };
+        let close =
+            rest[body_start..].find('}').ok_or_else(|| format!("unclosed `{}` in {s:?}", &rest[at..body_start]))?;
+        let body = &rest[body_start..body_start + close];
+        if is_var {
+            let valid = !body.is_empty()
+                && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !body.as_bytes()[0].is_ascii_digit();
+            if !valid {
+                return Err(format!("`${{{body}}}` is not a variable name"));
+            }
+            let value = var(body).ok_or_else(|| format!("environment variable {body} is not set"))?;
+            out.push_str(&value);
+        } else {
+            out.push_str(&read_secret_file(body)?);
+        }
+        rest = &rest[body_start + close + 1..];
+    }
+}
+
+fn read_secret_file(path: &str) -> Result<String, String> {
+    let full = match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        Some(p) => crate::paths::home()?.join(p).to_string_lossy().into_owned(),
+        None => path.to_string(),
+    };
+    let meta = fs::metadata(&full).map_err(|e| format!("{{file:{path}}}: {e}"))?;
+    // On Windows, files under the user profile are private by default (ACLs).
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
+        log!("warning: {full} can be read by other users; `chmod 600` it");
+    }
+    let text = fs::read_to_string(&full).map_err(|e| format!("{{file:{path}}}: {e}"))?;
+    Ok(text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(&text).to_string())
+}
 
 impl Spec {
+    /// Parse a servers.json entry, expanding variables from the daemon's environment.
     pub fn from_json(v: &Value) -> Result<Spec, String> {
+        Spec::from_json_with(v, &|k| std::env::var(k).ok())
+    }
+
+    pub fn from_json_with(v: &Value, var: &dyn Fn(&str) -> Option<String>) -> Result<Spec, String> {
         let obj = v.as_object().ok_or("must be an object")?;
         let strings = |key: &str| -> Result<Vec<String>, String> {
             match obj.get(key) {
@@ -41,17 +120,23 @@ impl Spec {
             .get("command")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or("`command` (a string) is required")?
-            .to_string();
+            .ok_or("`command` (a string) is required")?;
+        let command = expand(command, var).map_err(|e| format!("command: {e}"))?;
+        let args = strings("args")?
+            .iter()
+            .map(|a| expand(a, var))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("args: {e}"))?;
         let mut env = BTreeMap::new();
         if let Some(e) = obj.get("env") {
             for (k, v) in e.as_object().ok_or("`env` must be an object")? {
-                env.insert(k.clone(), v.as_str().ok_or("`env` values must be strings")?.to_string());
+                let raw = v.as_str().ok_or("`env` values must be strings")?;
+                env.insert(k.clone(), expand(raw, var).map_err(|e| format!("env {k}: {e}"))?);
             }
         }
         let cwd = match obj.get("cwd") {
             None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::String(s)) => Some(expand(s, var).map_err(|e| format!("cwd: {e}"))?),
             Some(_) => return Err("`cwd` must be a string".into()),
         };
         let idle_timeout = match obj.get("idle_timeout") {
@@ -62,19 +147,36 @@ impl Spec {
                 None => return Err("`idle_timeout` must be a whole number of seconds (0 = never)".into()),
             },
         };
-        Ok(Spec { command, args: strings("args")?, env, cwd, key_files: strings("key_files")?, idle_timeout })
+        Ok(Spec { command, args, env, cwd, key_files: strings("key_files")?, idle_timeout, base_env: None })
     }
+}
+
+/// The last lines a server wrote to stderr (each is also logged).
+#[derive(Default)]
+struct StderrTail {
+    lines: Mutex<VecDeque<String>>,
+    done: Mutex<bool>,
+    ended: Condvar,
 }
 
 /// A running server. `stdout` is handed out separately so a pump thread can own it.
 pub struct Server {
     child: Arc<Mutex<Child>>,
     stdin: ChildStdin,
+    stderr: Arc<StderrTail>,
 }
 
-pub fn spawn(spec: &Spec) -> io::Result<(Server, BufReader<ChildStdout>)> {
-    let mut cmd = Command::new(proc::program(&spec.command));
-    cmd.args(&spec.args).envs(&spec.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+pub fn spawn(name: &str, spec: &Spec) -> io::Result<(Server, BufReader<ChildStdout>)> {
+    // Environment variable names are case-insensitive on Windows (`Path`).
+    let path = [Some(&spec.env), spec.base_env.as_ref()]
+        .into_iter()
+        .flatten()
+        .find_map(|e| e.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.as_str()));
+    let mut cmd = Command::new(proc::program(&spec.command, path));
+    if let Some(base) = &spec.base_env {
+        cmd.env_clear().envs(base);
+    }
+    cmd.args(&spec.args).envs(&spec.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Its own process group: a signal meant for the daemon does not reach it.
     proc::own_process_group(&mut cmd);
     if let Some(dir) = &spec.cwd {
@@ -83,7 +185,39 @@ pub fn spawn(spec: &Spec) -> io::Result<(Server, BufReader<ChildStdout>)> {
     let mut child = cmd.spawn()?;
     let stdin = child.stdin.take().ok_or_else(|| io::Error::other("no stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| io::Error::other("no stdout"))?;
-    Ok((Server { child: Arc::new(Mutex::new(child)), stdin }, BufReader::new(stdout)))
+    let stderr = child.stderr.take().ok_or_else(|| io::Error::other("no stderr"))?;
+    let tail = Arc::new(StderrTail::default());
+    {
+        let tail = Arc::clone(&tail);
+        let name = name.to_string();
+        thread::spawn(move || {
+            let mut r = BufReader::new(stderr);
+            loop {
+                let mut raw = Vec::new();
+                match r.read_until(b'\n', &mut raw) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line = String::from_utf8_lossy(&raw).trim_end().to_string();
+                if line.is_empty() {
+                    continue;
+                }
+                log!("[{name}] {line}");
+                let mut short: String = line.chars().take(STDERR_LINE_MAX).collect();
+                if short.len() < line.len() {
+                    short.push('…');
+                }
+                let mut l = tail.lines.lock().unwrap_or_else(|p| p.into_inner());
+                if l.len() == STDERR_LINES {
+                    l.pop_front();
+                }
+                l.push_back(short);
+            }
+            *tail.done.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            tail.ended.notify_all();
+        });
+    }
+    Ok((Server { child: Arc::new(Mutex::new(child)), stdin, stderr: tail }, BufReader::new(stdout)))
 }
 
 pub fn encode(v: &Value) -> Vec<u8> {
@@ -106,16 +240,29 @@ impl Server {
         Arc::clone(&self.child)
     }
 
+    pub fn pid(&self) -> u32 {
+        self.child.lock().unwrap_or_else(|p| p.into_inner()).id()
+    }
+
+    /// The last stderr lines, waiting up to `wait` for a dying server to finish writing them.
+    pub fn stderr_tail(&self, wait: Duration) -> Vec<String> {
+        let done = self.stderr.done.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = self.stderr.ended.wait_timeout_while(done, wait, |d| !*d);
+        self.stderr.lines.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect()
+    }
+
+    /// `what` went wrong, plus a hint and the server's last stderr lines.
+    pub fn explain(&self, what: &str) -> String {
+        explain(what, &self.stderr_tail(Duration::from_millis(500)))
+    }
+
     /// Close stdin, give the server a few seconds to leave, then kill it.
     pub fn finish(self) {
-        let Server { child, stdin } = self;
+        let Server { child, stdin, .. } = self;
         drop(stdin);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let mut c = match child.lock() {
-                Ok(c) => c,
-                Err(p) => p.into_inner(),
-            };
+            let mut c = child.lock().unwrap_or_else(|p| p.into_inner());
             match c.try_wait() {
                 Ok(Some(_)) | Err(_) => return,
                 Ok(None) if Instant::now() >= deadline => {
@@ -129,6 +276,45 @@ impl Server {
             thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// A likely cause, from the error and the server's stderr.
+pub fn hint(what: &str, stderr: &[String]) -> Option<&'static str> {
+    let all = format!("{what}\n{}", stderr.join("\n")).to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| all.contains(n));
+    if has(&["environment variable", "env var", "is not set", "missing required"]) {
+        Some("a setting is missing: check `env` for this server in servers.json, or the variable it names")
+    } else if has(&["no module named", "cannot find module", "module not found", "modulenotfounderror"]) {
+        Some("the server's dependencies are not installed (npm install / pip install / uv sync)")
+    } else if has(&["command not found", "no such file or directory", "enoent", "os error 2"]) {
+        Some("the command or a file it needs was not found: use an absolute path in servers.json (the daemon's PATH may differ from your shell's)")
+    } else if has(&["permission denied", "eacces", "os error 13"]) {
+        Some("permission denied: check that the command is executable (chmod +x) and the files it uses are readable")
+    } else if has(&["unauthorized", "authentication", "invalid token", "invalid api key", "forbidden"]) {
+        Some("authentication failed: check the credentials this server uses")
+    } else if has(&["address already in use", "eaddrinuse"]) {
+        Some("a port the server needs is taken; another copy may be running")
+    } else if has(&["the server closed its output"]) {
+        Some("the server exited during start-up; its stderr above usually says why")
+    } else {
+        None
+    }
+}
+
+pub fn explain(what: &str, stderr: &[String]) -> String {
+    let mut msg = what.to_string();
+    if let Some(h) = hint(what, stderr) {
+        msg.push_str("\nHint: ");
+        msg.push_str(h);
+    }
+    if !stderr.is_empty() {
+        msg.push_str("\nLast lines the server wrote to stderr:");
+        for l in stderr {
+            msg.push_str("\n  ");
+            msg.push_str(l);
+        }
+    }
+    msg
 }
 
 /// Read lines until the response with `id`; anything else (logs, notifications) is dropped.
@@ -172,4 +358,71 @@ pub fn handshake(server: &mut Server, out: &mut BufReader<ChildStdout>, init_par
         .send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         .map_err(|e| format!("writing to the server: {e}"))?;
     Ok(r.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// Spawn and handshake. Errors carry a hint and the server's last stderr lines.
+pub fn start(name: &str, spec: &Spec, init_params: &Value) -> Result<(Server, BufReader<ChildStdout>, Value), String> {
+    let (mut srv, mut out) = spawn(name, spec).map_err(|e| {
+        let what = format!("cannot start `{}`: {e}", spec.command);
+        explain(&what, &[])
+    })?;
+    match handshake(&mut srv, &mut out, init_params) {
+        Ok(init) => Ok((srv, out, init)),
+        Err(e) => {
+            let msg = srv.explain(&e);
+            srv.finish();
+            Err(msg)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vars(k: &str) -> Option<String> {
+        match k {
+            "TOKEN" => Some("s3cr3t".into()),
+            "HOME_DIR" => Some("/home/me".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn expands_variables_and_escapes() {
+        assert_eq!(expand("plain", &vars).unwrap(), "plain");
+        assert_eq!(expand("Bearer ${TOKEN}", &vars).unwrap(), "Bearer s3cr3t");
+        assert_eq!(expand("${HOME_DIR}/x-${TOKEN}", &vars).unwrap(), "/home/me/x-s3cr3t");
+        assert_eq!(expand("cost $${TOKEN}", &vars).unwrap(), "cost ${TOKEN}");
+        assert_eq!(expand("{{file:/x}", &vars).unwrap(), "{file:/x}");
+        assert!(expand("${MISSING}", &vars).unwrap_err().contains("MISSING is not set"));
+        assert!(expand("${1BAD}", &vars).is_err());
+        assert!(expand("${TOKEN", &vars).is_err());
+    }
+
+    #[test]
+    fn expands_files() {
+        let dir = std::env::temp_dir().join(format!("mcpl-secret-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("token");
+        fs::write(&f, "abc123\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let s = format!("key={{file:{}}}", f.display());
+        assert_eq!(expand(&s, &vars).unwrap(), "key=abc123");
+        assert!(expand("{file:/does/not/exist}", &vars).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hints() {
+        assert!(hint("cannot start `nope`: No such file or directory (os error 2)", &[])
+            .unwrap()
+            .contains("not found"));
+        assert!(hint("the server closed its output", &["ModuleNotFoundError: No module named 'x'".into()])
+            .unwrap()
+            .contains("dependencies"));
+        assert!(hint("x", &["Error: API_KEY environment variable is required".into()]).unwrap().contains("setting"));
+        assert_eq!(hint("something odd", &[]), None);
+    }
 }

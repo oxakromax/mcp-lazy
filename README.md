@@ -46,12 +46,26 @@ Restart your Claude Code sessions. Your servers keep their names and tools; they
 just don't run until you use them. For Codex, opencode or by hand, see
 [Point your client at it](#2-point-your-client-at-it).
 
+**Just one server, no config file?** Put `mcp-lazy run --` in front of its command
+in any client:
+
+```bash
+claude mcp add --scope user filesystem -- mcp-lazy run -- npx -y @modelcontextprotocol/server-filesystem@2.4.1 ~/projects
+```
+
+Then check what is running and how much memory it takes:
+
+```bash
+mcp-lazy status
+```
+
 ## Contents
 
 - [What it does](#what-it-does)
 - [How it works](#how-it-works)
 - [Install](#install) · [Update](#update)
 - [Configure](#configure)
+- [Commands](#commands)
 - [`connect` or `hub`?](#connect-or-hub)
 - [The hub in detail](#the-hub-in-detail)
 - [Things to know](#things-to-know) · [Security](#security)
@@ -73,6 +87,11 @@ just don't run until you use them. For Codex, opencode or by hand, see
   name is noticed within 30 seconds and announced with
   `notifications/tools/list_changed`, so open sessions get the new tools.
 - **Can add servers live**, too, with the optional [`hub`](#connect-or-hub) entry.
+- **Says why a server failed.** If a server cannot start or crashes, the client
+  gets the error with a likely cause and the last lines the server wrote to
+  stderr, instead of a bare "connection closed".
+- **Keeps secrets out of the config.** `${VAR}` and `{file:/path}` in
+  `servers.json` are filled in when the server starts.
 
 ## How it works
 
@@ -208,6 +227,26 @@ Any stdio MCP server works: whatever you would put in your client's `command` an
 | `key_files` | extra files whose change means "the server was updated", for when the command itself does not change (a wrapper script, a launcher, an install record) |
 | `idle_timeout` | seconds without traffic before the real server is stopped; default `1800`; `0` keeps it until the session ends |
 
+**Secrets.** In `command`, `args`, `env` and `cwd`, `${NAME}` is replaced by an
+environment variable and `{file:/path/to/secret}` by that file's contents (without
+the trailing newline; `~/` works). Keep secret files `chmod 600`; mcp-lazy warns
+in its log when other users can read one (on Windows, keep them inside your user
+profile, which only you can read). A missing variable or file is reported
+to the client when it connects. Write `$${` or `{{file:` for a literal `${` or
+`{file:`.
+
+```json
+"github": {
+  "command": "npx",
+  "args": ["-y", "@modelcontextprotocol/server-github@2025.4.8"],
+  "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "{file:~/.config/mcp-lazy/secrets/github}" }
+}
+```
+
+Variables come from the daemon's environment, which is the environment of the
+client session that started it. For values that must not depend on that, prefer
+`{file:...}`.
+
 Server names may use letters, digits, `-`, `_` and `.`. Changes to existing
 entries reach open sessions without a restart; a new entry needs a new session
 with `connect`, or none with [`hub`](#connect-or-hub).
@@ -265,6 +304,45 @@ args = ["connect", "filesystem"]
 | Claude Code | tested | tested, including a server added mid-session |
 | opencode | tested | not tested yet |
 | Codex | configuration accepted; session not tested yet | not tested yet |
+
+## Commands
+
+| command | what it does |
+|---|---|
+| `mcp-lazy connect NAME` | what your client runs for the `servers.json` entry `NAME` |
+| `mcp-lazy run [--idle-timeout SECS] [--] COMMAND [ARGS...]` | the same for a server written right in the client's config, without `servers.json` |
+| `mcp-lazy hub [--only a,b] [--except a,b]` | one client entry for many servers; see [below](#connect-or-hub) |
+| `mcp-lazy status [--json]` | the daemon, every open connection, and each server's state, PID, memory and idle time |
+| `mcp-lazy warmup [--force] [NAME...]` | probes servers now so the first session after an install or update does not wait; `--force` probes even when cached |
+| `mcp-lazy import claude [--write]` | moves Claude Code's stdio servers to `connect` entries |
+| `mcp-lazy daemon` | the shared daemon; started for you by the other commands |
+
+**`run`** passes the client's whole environment and working directory to the
+server, the way the client would have started it, so servers that read
+`GITHUB_TOKEN` from the client's `env` block or work on "the current project"
+keep working. The cache entry depends on the command, its arguments and the
+working directory, not on the environment. Updates are noticed as for `connect`,
+but there is no `servers.json` entry to change: edit the client's config instead.
+
+**`status`** looks like this:
+
+```
+mcp-lazy daemon 0.2.0 · pid 48113 · up 2h 05m · 14 connections
+
+KIND     SERVER                         STATE     PID     MEMORY    IDLE    CALLS
+connect  gridcraft                      running   51022   9.4 MB    1m 12s  0
+run      run-npx-7a58e8d6 (npx -y ...)  running   51190   86.2 MB   12s     1
+connect  effectcraft                    sleeping  -       -         -       -
+...
+
+2 of 14 servers running, 95.6 MB in total.
+```
+
+Memory includes the server's child processes (an `npx` server is mostly its
+`node` child). It is read from `/proc`, so it shows `-` on systems without it.
+
+**`warmup`** uses the protocol versions your clients have asked for before
+(remembered in the cache directory), or a current default on a fresh install.
 
 ## `connect` or `hub`?
 
@@ -355,9 +433,9 @@ Everything runs as your user, and only your user can talk to the daemon:
 and every server's stderr. When the daemon starts and the log is over 5 MB, it is
 moved to `daemon.log.1`.
 
-**A server fails to connect.** Look in the log for its name. The usual causes are
-a name missing from `servers.json`, a `command` that is not found, or a server
-that crashes on start. Run the command from `servers.json` by hand to see its error.
+**A server fails to connect.** The client shows mcp-lazy's error, with a likely
+cause and the server's last stderr lines. `mcp-lazy warmup NAME` shows the same
+from the terminal. The log has every line, prefixed with the server's name.
 
 **I upgraded mcp-lazy and nothing changed.** `mcp-lazy update` hands over to the
 new version by itself. After any other kind of upgrade (or from a version older
@@ -414,13 +492,15 @@ cargo test --features test-support
 
 The integration tests run the real binary against a small fake MCP server
 (`src/bin/fake_server.rs`). They cover lazy start, the shared cache, idle stop
-and restart, long calls outliving the idle timer and update notifications; for
-the hub, routing by prefix, each server starting on its own first call, prompt
-and resource prefixes, `--only`/`--except`, and servers added and removed while a
-session is open; both transports, the daemon hand-over, and `mcp-lazy update`
-against a local fake release signed with a test key (good, forged and replayed
-signatures). CI runs `cargo fmt --check`, `cargo clippy` and the tests on Linux,
-macOS and Windows, plus a build with the minimum Rust version.
+and restart, long calls outliving the idle timer, update notifications, `run`
+with the client's environment, secret expansion, errors from crashing or missing
+servers, `status` and `warmup`; and, for the hub, routing by prefix, each server
+starting on its own first call, prompt and resource prefixes, `--only`/`--except`,
+and servers added and removed while a session is open;
+both transports, the daemon hand-over, and `mcp-lazy update` against a local fake
+release signed with a test key (good, forged and replayed signatures). CI runs
+`cargo fmt --check`, `cargo clippy` and the tests on Linux, macOS and Windows,
+plus a build with the minimum Rust version.
 
 ### Publishing a release
 

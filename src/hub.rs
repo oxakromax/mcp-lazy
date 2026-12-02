@@ -255,7 +255,10 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<Stream>, writer: 
         let h = Arc::clone(&hub);
         thread::spawn(move || h.watch());
     }
+    let weak = Arc::downgrade(&hub);
+    let reg = hub.d.register(Box::new(move || weak.upgrade().map(|h| h.status()).unwrap_or(Value::Null)));
     hub.run(reader);
+    hub.d.unregister(reg);
     hub.closed.store(true, Ordering::SeqCst);
     let _ = lock(&hub.writer).shutdown(Shutdown::Both);
     let all: Vec<Arc<Backend>> = lock(&hub.backends).values().cloned().collect();
@@ -268,6 +271,25 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<Stream>, writer: 
 }
 
 impl Hub {
+    fn status(&self) -> Value {
+        let backends: Vec<Arc<Backend>> = lock(&self.backends).values().cloned().collect();
+        let servers: Vec<Value> = backends
+            .iter()
+            .map(|b| {
+                let st = lock(&b.st);
+                let mut v = match &st.live {
+                    Some(l) => crate::daemon::server_status(l.server.pid(), l.last, l.in_flight.len()),
+                    None if st.starting => json!({"state": "starting"}),
+                    None => json!({"state": "sleeping"}),
+                };
+                v["name"] = json!(b.name);
+                v["idle_timeout_secs"] = json!(st.spec.idle_timeout.map(|d| d.as_secs()));
+                v
+            })
+            .collect();
+        json!({"kind": "hub", "name": "hub", "selection": self.sel.to_json(), "servers": servers})
+    }
+
     fn send(&self, v: &Value) {
         let mut w = lock(&self.writer);
         if w.write_all(&encode(v)).and_then(|_| w.flush()).is_err() {
@@ -366,15 +388,7 @@ impl Hub {
     fn start(self: Arc<Self>, b: Arc<Backend>) {
         let params = lock(&self.init_params).clone().unwrap_or_else(|| json!({}));
         let spec = lock(&b.st).spec.clone();
-        let started = server::spawn(&spec).map_err(|e| format!("cannot start `{}`: {e}", spec.command)).and_then(
-            |(mut srv, mut out)| match server::handshake(&mut srv, &mut out, &params) {
-                Ok(init) => Ok((srv, out, init)),
-                Err(e) => {
-                    srv.finish();
-                    Err(e)
-                }
-            },
-        );
+        let started = server::start(&b.name, &spec, &params);
         match started {
             Ok((srv, out, init)) => {
                 let generation = b.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -483,17 +497,20 @@ impl Hub {
                 let l = st.live.take().expect("checked above");
                 drop(st);
                 lock(&b.internal).clear();
+                let why = l.server.explain("the MCP server exited before answering");
+                let ids = l.in_flight.clone();
                 l.server.finish();
                 log!("hub: {}: the real server exited", b.name);
-                l.in_flight
+                (ids, why)
             } else {
-                HashSet::new()
+                (HashSet::new(), String::new())
             }
         };
+        let (orphans, why) = orphans;
         for key in orphans {
             lock(&self.calls).remove(&key);
             if let Ok(id) = serde_json::from_str::<Value>(&key) {
-                self.reply_error(&id, -32603, "the MCP server exited before answering");
+                self.reply_error(&id, -32603, &format!("mcp-lazy: {}: {why}", b.name));
             }
         }
     }

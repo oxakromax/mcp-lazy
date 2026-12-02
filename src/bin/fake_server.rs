@@ -1,12 +1,12 @@
 //! A tiny MCP server for the integration tests (built with `--features test-support`).
 //!
-//! `mcp-lazy-fake-server [--tools a,b] [--name N] [--extras]`. Each start
+//! `mcp-lazy-fake-server [--tools a,b] [--name N] [--extras] [--crash MSG]`. Each start
 //! appends a line to the file named by FAKE_MCP_MARKER, so tests can count how
 //! often it really started.
 //! Tools: any listed name answers `pid=<pid> server=<N> tool=<name>`; `sleep`
 //! waits `ms` first; `link` also returns a resource link to `fake://N/doc`.
 //! `--extras` adds a `greet` prompt, the resource `fake://N/doc` and the
-//! template `fake://N/item/{id}`.
+//! template `fake://N/item/{id}`. `--crash MSG` writes MSG to stderr and exits.
 
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -27,6 +27,10 @@ fn main() {
     if let Some(marker) = env::var_os("FAKE_MCP_MARKER") {
         let mut f = fs::OpenOptions::new().create(true).append(true).open(marker).expect("marker");
         writeln!(f, "start {}", std::process::id()).expect("marker");
+    }
+    if let Some(msg) = args.iter().position(|a| a == "--crash").and_then(|i| args.get(i + 1)) {
+        eprintln!("{msg}");
+        std::process::exit(1);
     }
     let stdin = io::stdin();
     let mut out = io::stdout().lock();

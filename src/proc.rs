@@ -63,10 +63,15 @@ fn has_separator(cmd: &str) -> bool {
 /// The file `cmd` runs, the way the OS looks it up. On Windows this also finds
 /// `npx.cmd`, `uvx.exe`, ... from a bare `npx`, following `PATHEXT`.
 pub fn resolve_command(cmd: &str) -> Option<PathBuf> {
+    resolve_in(cmd, &env::var_os("PATH")?)
+}
+
+/// `resolve_command` with the given `PATH`.
+pub fn resolve_in(cmd: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
     if has_separator(cmd) {
         return Some(PathBuf::from(cmd));
     }
-    let dirs: Vec<PathBuf> = env::split_paths(&env::var_os("PATH")?).collect();
+    let dirs: Vec<PathBuf> = env::split_paths(path).collect();
     let exts: Vec<String> = if cfg!(windows) {
         let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
         std::iter::once(String::new())
@@ -81,9 +86,15 @@ pub fn resolve_command(cmd: &str) -> Option<PathBuf> {
 
 /// The program to hand to `Command::new`. Windows' process creation only finds
 /// `.exe` files on its own, so `npx` must become the full path of `npx.cmd`.
-pub fn program(cmd: &str) -> PathBuf {
+/// `path` is the `PATH` the server will get, when it is not the daemon's own
+/// (`mcp-lazy run` passes the client's environment).
+pub fn program(cmd: &str, path: Option<&str>) -> PathBuf {
     if cfg!(windows) {
-        if let Some(p) = resolve_command(cmd) {
+        let found = match path {
+            Some(p) => resolve_in(cmd, std::ffi::OsStr::new(p)),
+            None => resolve_command(cmd),
+        };
+        if let Some(p) = found {
             return p;
         }
     }

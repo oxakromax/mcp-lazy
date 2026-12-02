@@ -22,8 +22,9 @@ use crate::paths::Paths;
 use crate::server::{self, encode, Server, Spec};
 use crate::transport::{self, Listener, Pending, Stream};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::process::ChildStdout;
@@ -102,11 +103,72 @@ pub(crate) struct Daemon {
     pub(crate) cache: Cache,
     active: Mutex<(usize, Instant)>,
     pub(crate) update_check: Duration,
+    started: Instant,
+    /// What `mcp-lazy status` reports, one entry per open connection.
+    sessions: Mutex<BTreeMap<u64, StatusFn>>,
+    next_session: AtomicU64,
+}
+
+/// Reports one connection's state for `mcp-lazy status`.
+pub(crate) type StatusFn = Box<dyn Fn() -> Value + Send + Sync>;
+
+impl Daemon {
+    pub(crate) fn register(&self, f: StatusFn) -> u64 {
+        let id = self.next_session.fetch_add(1, Ordering::SeqCst);
+        lock(&self.sessions).insert(id, f);
+        id
+    }
+
+    pub(crate) fn unregister(&self, id: u64) {
+        lock(&self.sessions).remove(&id);
+    }
+
+    fn status(&self) -> Value {
+        // Collect the reporters first: each one takes its own session's locks.
+        let reports: Vec<Value> = {
+            let s = lock(&self.sessions);
+            s.values().map(|f| f()).collect()
+        };
+        json!({
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "uptime_secs": self.started.elapsed().as_secs(),
+            "socket": transport::endpoint(&self.paths),
+            "config": self.paths.config,
+            "sessions": reports,
+        })
+    }
+}
+
+/// Resident memory of a process and all its descendants, in KiB (Linux only).
+pub(crate) fn rss_kb(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let own: u64 =
+        status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?.trim().trim_end_matches(" kB").trim().parse().ok()?;
+    let mut total = own;
+    if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
+        for t in tasks.flatten() {
+            if let Ok(kids) = fs::read_to_string(t.path().join("children")) {
+                for k in kids.split_whitespace().filter_map(|k| k.parse::<u32>().ok()) {
+                    total += rss_kb(k).unwrap_or(0);
+                }
+            }
+        }
+    }
+    Some(total)
+}
+
+/// One running server, as `mcp-lazy status` shows it.
+pub(crate) fn server_status(pid: u32, last: Instant, in_flight: usize) -> Value {
+    json!({"state": "running", "pid": pid, "rss_kb": rss_kb(pid), "idle_secs": last.elapsed().as_secs(), "in_flight": in_flight})
 }
 
 struct Session {
     d: Arc<Daemon>,
     name: String,
+    /// Started by `mcp-lazy run`: its spec came with the connection, not from servers.json.
+    adhoc: bool,
+    started: Instant,
     spec: Mutex<Spec>,
     writer: Mutex<Stream>,
     live: Mutex<Option<Live>>,
@@ -138,6 +200,22 @@ impl Session {
         lock(&self.live).is_some()
     }
 
+    fn status(&self) -> Value {
+        let spec = lock(&self.spec).clone();
+        let mut v = match lock(&self.live).as_ref() {
+            Some(l) => server_status(l.server.pid(), l.last, l.in_flight.len()),
+            None => json!({"state": "sleeping"}),
+        };
+        v["kind"] = json!(if self.adhoc { "run" } else { "connect" });
+        v["name"] = json!(self.name);
+        v["connected_secs"] = json!(self.started.elapsed().as_secs());
+        v["idle_timeout_secs"] = json!(spec.idle_timeout.map(|d| d.as_secs()));
+        if self.adhoc {
+            v["command"] = json!(std::iter::once(spec.command).chain(spec.args).collect::<Vec<_>>().join(" "));
+        }
+        v
+    }
+
     /// The cached answers for the current spec, probing the server if they are stale.
     fn current(&self) -> Result<Value, String> {
         let params = lock(&self.init_params).clone().ok_or("not initialized")?;
@@ -150,9 +228,11 @@ impl Session {
         if lock(&self.init_params).is_none() {
             return;
         }
-        match load_spec(&self.d.paths, &self.name) {
-            Ok(spec) => *lock(&self.spec) = spec,
-            Err(e) => log!("{}: keeping the previous settings ({e})", self.name),
+        if !self.adhoc {
+            match load_spec(&self.d.paths, &self.name) {
+                Ok(spec) => *lock(&self.spec) = spec,
+                Err(e) => log!("{}: keeping the previous settings ({e})", self.name),
+            }
         }
         let now = match self.current() {
             Ok(c) => c,
@@ -184,11 +264,7 @@ impl Session {
     fn start(self: &Arc<Self>) -> Result<(), String> {
         let params = lock(&self.init_params).clone().ok_or("not initialized")?;
         let spec = lock(&self.spec).clone();
-        let (mut srv, mut out) = server::spawn(&spec).map_err(|e| format!("cannot start `{}`: {e}", spec.command))?;
-        if let Err(e) = server::handshake(&mut srv, &mut out, &params) {
-            srv.finish();
-            return Err(e);
-        }
+        let (srv, out, _) = server::start(&self.name, &spec, &params)?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *lock(&self.live) = Some(Live { server: srv, in_flight: HashSet::new(), last: Instant::now(), generation });
         let me = Arc::clone(self);
@@ -227,16 +303,18 @@ impl Session {
                     let l = live.take().expect("checked above");
                     drop(live);
                     let ids = l.in_flight.clone();
+                    let why = l.server.explain("the MCP server exited before answering");
                     l.server.finish();
                     log!("{}: the real server exited", self.name);
-                    ids
+                    (ids, why)
                 }
-                _ => HashSet::new(),
+                _ => (HashSet::new(), String::new()),
             }
         };
+        let (orphans, why) = orphans;
         for key in orphans {
             if let Ok(id) = serde_json::from_str::<Value>(&key) {
-                self.reply_error(&id, -32603, "the MCP server exited before answering");
+                self.reply_error(&id, -32603, &format!("mcp-lazy: {}: {why}", self.name));
             }
         }
     }
@@ -373,6 +451,63 @@ impl Session {
     }
 }
 
+/// First line of a `mcp-lazy status` connection.
+pub(crate) const STATUS_HEADER: &str = "@status";
+/// First line of a `mcp-lazy run` connection: `@run {json}`.
+pub(crate) const RUN_HEADER: &str = "@run ";
+
+/// A connection we cannot serve: answer its first request with the reason, so
+/// the client shows it instead of a bare "connection closed".
+fn reject(mut reader: BufReader<Stream>, mut writer: Stream, name: &str, why: &str) -> Result<(), String> {
+    log!("{name}: {why}");
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line).map(|n| n > 0).unwrap_or(false) {
+        if let Ok(m) = serde_json::from_slice::<Value>(&line) {
+            if let (Some(id), Some(_)) = (m.get("id"), m.get("method")) {
+                let msg = format!("mcp-lazy: {name}: {}", server::explain(why, &[]));
+                let _ = writer.write_all(&encode(
+                    &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": msg}}),
+                ));
+                break;
+            }
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
+/// `@run {"command", "args", "cwd", "idle_timeout", "env"}`: `env` is the
+/// client's whole environment, used as the base (not part of the cache key).
+fn adhoc_spec(json: &str) -> Result<(String, Spec), String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("bad run request: {e}"))?;
+    let mut base = BTreeMap::new();
+    if let Some(env) = v.get("env").and_then(Value::as_object) {
+        for (k, val) in env {
+            if let Some(val) = val.as_str() {
+                base.insert(k.clone(), val.to_string());
+            }
+        }
+    }
+    let mut spec_json = v.clone();
+    if let Some(o) = spec_json.as_object_mut() {
+        o.remove("env");
+    }
+    let lookup = |k: &str| base.get(k).cloned();
+    let mut spec = Spec::from_json_with(&spec_json, &lookup)?;
+    spec.base_env = Some(base);
+    let mut h = DefaultHasher::new();
+    (&spec.command, &spec.args, &spec.cwd).hash(&mut h);
+    let stem: String = std::path::Path::new(&spec.command)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(24)
+        .collect();
+    Ok((format!("run-{stem}-{:08x}", h.finish() as u32), spec))
+}
+
 fn handle(conn: Pending, d: Arc<Daemon>) {
     let result = (|| -> Result<(), String> {
         let conn = conn.open()?;
@@ -380,16 +515,20 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
         let mut reader = BufReader::new(conn);
         let mut name = String::new();
         reader.read_line(&mut name).map_err(|e| e.to_string())?;
+        if name.trim_end() == STATUS_HEADER {
+            let mut w = writer;
+            let _ = w.write_all(&encode(&d.status()));
+            return Ok(());
+        }
         if let Some(selection) = name.strip_prefix(hub::HEADER) {
             let selection = hub::Selection::from_header(selection)?;
             hub::serve(Arc::clone(&d), selection, reader, writer);
             return Ok(());
         }
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            return Ok(()); // closed without asking for anything (such as the wake-up below)
+        if name.trim().is_empty() {
+            return Ok(()); // closed without asking for anything (such as the retire wake-up)
         }
-        if name == RETIRE {
+        if name.trim() == RETIRE {
             log!("asked to retire: no new connections; finishing the open ones");
             RETIRING.store(true, Ordering::SeqCst);
             let _ = writer.write_all(b"ok\n");
@@ -397,13 +536,26 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             let _ = transport::connect(&d.paths);
             return Ok(());
         }
-        if !valid_name(&name) {
-            return Err(format!("invalid server name {name:?}"));
-        }
-        let spec = load_spec(&d.paths, &name).map_err(|e| format!("{name}: {e}"))?;
+        let (name, spec, adhoc) = if let Some(json) = name.strip_prefix(RUN_HEADER) {
+            match adhoc_spec(json.trim_end()) {
+                Ok((name, spec)) => (name, spec, true),
+                Err(e) => return reject(reader, writer, "run", &e),
+            }
+        } else {
+            let name = name.trim().to_string();
+            if !valid_name(&name) {
+                return reject(reader, writer, &name, "invalid server name");
+            }
+            match load_spec(&d.paths, &name) {
+                Ok(spec) => (name, spec, false),
+                Err(e) => return reject(reader, writer, &name, &e),
+            }
+        };
         let session = Arc::new(Session {
             d: Arc::clone(&d),
             name,
+            adhoc,
+            started: Instant::now(),
             spec: Mutex::new(spec),
             writer: Mutex::new(writer),
             live: Mutex::new(None),
@@ -416,7 +568,10 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             let s = Arc::clone(&session);
             thread::spawn(move || s.watch());
         }
+        let weak = Arc::downgrade(&session);
+        let reg = d.register(Box::new(move || weak.upgrade().map(|s| s.status()).unwrap_or(Value::Null)));
         session.run(reader);
+        d.unregister(reg);
         session.closed.store(true, Ordering::SeqCst);
         let _ = lock(&session.writer).shutdown(Shutdown::Both);
         if let Some(l) = lock(&session.live).take() {
@@ -464,6 +619,9 @@ pub fn run() -> Result<(), String> {
         cache: Cache::default(),
         active: Mutex::new((0, Instant::now())),
         update_check: env_secs("MCP_LAZY_UPDATE_CHECK", DEFAULT_UPDATE_CHECK_SECS),
+        started: Instant::now(),
+        sessions: Mutex::new(BTreeMap::new()),
+        next_session: AtomicU64::new(1),
     });
 
     {

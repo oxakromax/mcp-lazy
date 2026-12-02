@@ -4,11 +4,12 @@ use crate::log::log;
 use crate::proc;
 use crate::server::{self, Spec};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,6 +26,7 @@ pub const LIST_METHODS: [(&str, &str, &str); 4] = [
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_PAGES: usize = 100;
+const PROTOCOLS_FILE: &str = "protocols.json";
 
 /// Server names become file names, so keep them plain.
 pub fn valid_name(name: &str) -> bool {
@@ -61,18 +63,24 @@ pub fn file_for(cache_dir: &Path, name: &str, spec: &Spec, protocol: &str) -> Pa
 }
 
 /// Start the server, record its answers, and stop it.
-fn probe(spec: &Spec, init_params: &Value) -> Result<Value, String> {
-    let (mut srv, mut out) = server::spawn(spec).map_err(|e| format!("cannot start `{}`: {e}", spec.command))?;
+fn probe(name: &str, spec: &Spec, init_params: &Value) -> Result<Value, String> {
+    let (mut srv, mut out) = server::spawn(name, spec)
+        .map_err(|e| server::explain(&format!("cannot start `{}`: {e}", spec.command), &[]))?;
     let (done, watchdog) = mpsc::channel::<()>();
     let child = srv.killer();
-    thread::spawn(move || {
-        if let Err(RecvTimeoutError::Timeout) = watchdog.recv_timeout(PROBE_TIMEOUT) {
-            if let Ok(mut c) = child.lock() {
-                let _ = c.kill();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    {
+        let timed_out = Arc::clone(&timed_out);
+        thread::spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = watchdog.recv_timeout(PROBE_TIMEOUT) {
+                timed_out.store(true, Ordering::SeqCst);
+                if let Ok(mut c) = child.lock() {
+                    let _ = c.kill();
+                }
             }
-        }
-    });
-    let result = (|| {
+        });
+    }
+    let result = (|| -> Result<Value, String> {
         let init = server::handshake(&mut srv, &mut out, init_params)?;
         let caps = init.get("capabilities").cloned().unwrap_or(Value::Null);
         let mut lists = Map::new();
@@ -108,6 +116,13 @@ fn probe(spec: &Spec, init_params: &Value) -> Result<Value, String> {
         Ok(json!({ "initialize": init, "lists": lists }))
     })();
     drop(done);
+    let result = result.map_err(|e| {
+        if timed_out.load(Ordering::SeqCst) {
+            srv.explain(&format!("the server did not answer within {}s", PROBE_TIMEOUT.as_secs()))
+        } else {
+            srv.explain(&e)
+        }
+    });
     srv.finish();
     result
 }
@@ -135,12 +150,34 @@ fn remove_stale(cache_dir: &Path, name: &str, keep: &Path) {
 #[derive(Default)]
 pub struct Cache {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    protocols: Mutex<HashSet<String>>,
+}
+
+/// Protocol versions clients have asked for, so `warmup` can fill the right cache entries.
+pub fn known_protocols(cache_dir: &Path) -> Vec<String> {
+    fs::read(cache_dir.join(PROTOCOLS_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_slice::<Vec<String>>(&t).ok())
+        .unwrap_or_default()
 }
 
 impl Cache {
+    fn remember_protocol(&self, cache_dir: &Path, protocol: &str) {
+        if protocol.is_empty() || !self.protocols.lock().unwrap_or_else(|p| p.into_inner()).insert(protocol.into()) {
+            return;
+        }
+        let mut all = known_protocols(cache_dir);
+        if !all.iter().any(|p| p == protocol) {
+            all.push(protocol.to_string());
+            let _ = fs::create_dir_all(cache_dir);
+            let _ = write_atomic(&cache_dir.join(PROTOCOLS_FILE), &json!(all));
+        }
+    }
+
     pub fn load(&self, cache_dir: &Path, name: &str, spec: &Spec, init_params: &Value) -> Result<Value, String> {
         let protocol = init_params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
         let path = file_for(cache_dir, name, spec, protocol);
+        self.remember_protocol(cache_dir, protocol);
         let lock = {
             let mut m = self.locks.lock().unwrap_or_else(|p| p.into_inner());
             Arc::clone(m.entry(name.to_string()).or_default())
@@ -153,7 +190,7 @@ impl Cache {
                 }
             }
         }
-        let data = probe(spec, init_params)?;
+        let data = probe(name, spec, init_params)?;
         fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
         write_atomic(&path, &data)?;
         remove_stale(cache_dir, name, &path);
