@@ -1122,6 +1122,70 @@ fn import_from_editors() {
 }
 
 #[test]
+fn import_with_a_hub_entry_removes_the_servers_it_serves() {
+    let w = World::new("hubimport");
+    w.servers(json!({"old": {"command": FAKE, "args": ["--tools", "o"]}}));
+    let claude = w.root.join("claude-hub.json");
+    let write = |doc: Value| fs::write(&claude, doc.to_string()).unwrap();
+    write(json!({
+        "numStartups": 3,
+        "mcpServers": {
+            "hub": {"type": "stdio", "command": LAZY, "args": ["hub", "--except", "kept"], "env": {}},
+            "ms365": {"type": "stdio", "command": FAKE, "args": ["--tools", "m"], "env": {}},
+            "old": {"type": "stdio", "command": FAKE, "args": ["--tools", "o"], "env": {}},
+            "kept": {"type": "stdio", "command": FAKE, "args": ["--tools", "k"], "env": {}}
+        }
+    }));
+    let import = |write: bool| {
+        let mut args = vec!["import", "claude", "--file", claude.to_str().unwrap()];
+        if write {
+            args.push("--write");
+        }
+        let out = w.command_with(&args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    let text = import(false);
+    assert!(text.contains(&format!("move  ms365: {FAKE} (served by hub)")), "{text}");
+    assert!(text.contains("link  old: already in servers.json (served by hub)"), "{text}");
+    assert!(text.contains("move  kept: ") && !text.contains(&format!("kept: {FAKE} (served")), "{text}");
+    assert!(text.contains("skip  hub: already uses mcp-lazy"), "{text}");
+    assert!(read(&claude)["mcpServers"]["ms365"]["command"] == FAKE, "a dry run changes nothing");
+
+    import(true);
+    let doc = read(&claude);
+    let names: Vec<&String> = doc["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(names, ["hub", "kept"], "served servers are gone, not `connect` entries: {doc}");
+    assert_eq!(doc["mcpServers"]["kept"]["args"], json!(["connect", "kept"]), "the hub excludes it");
+    assert_eq!(doc["numStartups"], 3);
+    let servers = read(&w.root.join("config/mcp-lazy/servers.json"));
+    assert_eq!(servers["ms365"]["args"], json!(["--tools", "m"]));
+    assert_eq!(servers["kept"]["args"], json!(["--tools", "k"]));
+
+    // opencode: the hub is the first word of `command`.
+    let opencode = w.root.join("opencode-hub.json");
+    fs::write(
+        &opencode,
+        json!({"mcp": {
+            "hub": {"type": "local", "command": [LAZY, "hub"], "enabled": true},
+            "oc": {"type": "local", "command": [FAKE, "--tools", "x"], "enabled": true}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let out =
+        w.command_with(&["import", "opencode", "--write", "--file", opencode.to_str().unwrap()]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("(served by hub)"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let doc = read(&opencode);
+    assert!(doc["mcp"].get("oc").is_none() && doc["mcp"].get("hub").is_some(), "{doc}");
+}
+
+#[test]
 fn auto_import_moves_a_server_added_while_the_daemon_runs() {
     let w = World::new("autoimport");
     w.servers(json!({"fake": w.fake(json!({}))}));
