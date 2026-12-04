@@ -297,7 +297,10 @@ uses a variable only the editor can fill in (`${input:...}`, `${workspaceFolder}
 `${userHome}`) or an `envFile` is skipped and says why. A file with comments or
 trailing commas is not touched: mcp-lazy would lose them when it rewrites it. A
 server that is already in `servers.json` with the same command is just linked, so
-two clients can share one entry. Key order and everything else in the file stay
+two clients can share one entry. If the file already has an `mcp-lazy hub`
+entry, a server that hub offers is moved to `servers.json` and its entry is
+removed instead of rewritten (`move  NAME: ... (served by hub)`), so its tools
+are not listed twice. Key order and everything else in the file stay
 as they were; a timestamped backup is kept next to it. Restart the client's
 sessions afterwards.
 

@@ -1,8 +1,9 @@
 //! `mcp-lazy import CLIENT [--write] [--only a,b] [--except a,b] [--file PATH]`
 //!
 //! Moves a client's user-level stdio servers into servers.json and points each
-//! of its entries at `mcp-lazy connect NAME`. Without --write it only shows what
-//! it would do. Clients: `claude` (~/.claude.json), `gemini`
+//! of its entries at `mcp-lazy connect NAME`, or removes the entry when an
+//! `mcp-lazy hub` entry of the same client already serves it. Without --write
+//! it only shows what it would do. Clients: `claude` (~/.claude.json), `gemini`
 //! (~/.gemini/settings.json), `opencode` (~/.config/opencode/opencode.json),
 //! and the editors `cursor`, `vscode`, `antigravity` and `windsurf`.
 //!
@@ -11,6 +12,7 @@
 //! nobody changed it while mcp-lazy was working on it.
 
 use crate::cache::valid_name;
+use crate::hub::Selection;
 use crate::log::now_utc;
 use crate::paths::Paths;
 use serde_json::{Map, Value, json};
@@ -293,6 +295,29 @@ fn is_mcp_lazy(entry: &Value, client: Client, exe: &str) -> bool {
     cmd.is_some_and(|c| c == exe || Path::new(c).file_stem().is_some_and(|f| f == "mcp-lazy"))
 }
 
+fn is_disabled(entry: &Value) -> bool {
+    entry.get("disabled") == Some(&Value::Bool(true)) || entry.get("enabled") == Some(&Value::Bool(false))
+}
+
+/// What the client's enabled `mcp-lazy hub` entries serve.
+fn hubs(entries: &Map<String, Value>, client: Client, exe: &str) -> Vec<Selection> {
+    let words = |v: Option<&Value>| -> Option<Vec<String>> {
+        v?.as_array()?.iter().map(|w| w.as_str().map(String::from)).collect()
+    };
+    entries
+        .values()
+        .filter(|e| is_mcp_lazy(e, client, exe) && !is_disabled(e))
+        .filter_map(|e| {
+            let args = match client {
+                Client::Opencode => words(e.get("command"))?.split_off(1),
+                _ => words(e.get("args"))?,
+            };
+            let (first, rest) = args.split_first()?;
+            if first == "hub" { Selection::from_args(rest).ok() } else { None }
+        })
+        .collect()
+}
+
 fn read_json(path: &Path) -> Result<Value, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| {
@@ -373,7 +398,11 @@ fn import_once(client: Client, opts: &Options, path: &Path) -> Result<Option<Rep
     };
 
     say(format!("{} ({}):", client.label(), path.display()));
+    // Servers a hub entry already offers get no `connect` entry of their own:
+    // the client would list their tools twice.
+    let hubs = hubs(entries, client, &exe);
     let mut moved = Vec::new();
+    let mut served = Vec::new();
     for (name, entry) in entries.iter_mut() {
         if opts.only.as_ref().is_some_and(|o| !o.contains(name)) || opts.except.contains(name) {
             continue;
@@ -383,7 +412,7 @@ fn import_once(client: Client, opts: &Options, path: &Path) -> Result<Option<Rep
             skip("already uses mcp-lazy");
             continue;
         }
-        if entry.get("disabled") == Some(&Value::Bool(true)) || entry.get("enabled") == Some(&Value::Bool(false)) {
+        if is_disabled(entry) {
             skip("disabled in the client");
             continue;
         }
@@ -399,19 +428,28 @@ fn import_once(client: Client, opts: &Options, path: &Path) -> Result<Option<Rep
             continue;
         }
         let spec = found.spec();
+        let by_hub = hubs.iter().any(|h| h.wants(name));
+        let note = if by_hub { " (served by hub)" } else { "" };
         match servers_obj.get(name) {
             Some(existing) if *existing != spec => {
                 skip("a different server with this name is already in servers.json");
                 continue;
             }
-            Some(_) => say(format!("  link  {name}: already in servers.json")),
+            Some(_) => say(format!("  link  {name}: already in servers.json{note}")),
             None => {
                 servers_obj.insert(name.clone(), spec);
-                say(format!("  move  {name}: {}", found.command));
+                say(format!("  move  {name}: {}{note}", found.command));
             }
         }
-        rewrite(client, entry, &exe, name);
+        if by_hub {
+            served.push(name.clone());
+        } else {
+            rewrite(client, entry, &exe, name);
+        }
         moved.push(name.clone());
+    }
+    for name in &served {
+        entries.shift_remove(name);
     }
 
     if moved.is_empty() {
@@ -629,5 +667,36 @@ mod tests {
         assert_eq!(v, json!({"type": "stdio", "command": "/bin/mcp-lazy", "args": ["connect", "s"]}));
         assert_eq!(editor_only_variable("${env:A} and ${userHome}/x"), Some("${userHome}".into()));
         assert_eq!(editor_only_variable("plain ${env:A}"), None);
+    }
+
+    #[test]
+    fn hub_entries_per_client() {
+        let exe = "/bin/mcp-lazy";
+        let wants = |client, entries: Value, name| {
+            hubs(entries.as_object().unwrap(), client, exe).iter().any(|h| h.wants(name))
+        };
+        for c in [Client::Claude, Client::Gemini, Client::Cursor, Client::Vscode, Client::Antigravity, Client::Windsurf]
+        {
+            assert!(wants(c, json!({"hub": {"command": exe, "args": ["hub"]}, "s": {"command": "npx"}}), "s"), "{c:?}");
+            assert!(!wants(c, json!({"s": {"command": "npx"}}), "s"), "{c:?}: no hub");
+            assert!(!wants(c, json!({"x": {"command": exe, "args": ["connect", "x"]}}), "s"), "{c:?}: connect");
+        }
+        let oc = json!({"h": {"type": "local", "command": ["/elsewhere/mcp-lazy", "hub"], "enabled": true}});
+        assert!(wants(Client::Opencode, oc, "s"));
+        let off = json!({"h": {"type": "local", "command": [exe, "hub"], "enabled": false}});
+        assert!(!wants(Client::Opencode, off, "s"), "a disabled hub serves nothing");
+        let off = json!({"h": {"command": exe, "args": ["hub"], "disabled": true}});
+        assert!(!wants(Client::Windsurf, off, "s"));
+
+        let only = json!({"h": {"command": exe, "args": ["hub", "--only", "a,b"]}});
+        assert!(wants(Client::Claude, only.clone(), "a") && !wants(Client::Claude, only, "s"));
+        let except = json!({"h": {"command": exe, "args": ["hub", "--except=s"]}});
+        assert!(wants(Client::Claude, except.clone(), "a") && !wants(Client::Claude, except, "s"));
+        // Two hubs: a server either of them offers is served.
+        let two = json!({
+            "h1": {"command": exe, "args": ["hub", "--only", "a"]},
+            "h2": {"command": exe, "args": ["hub", "--only", "b"]}
+        });
+        assert!(wants(Client::Claude, two.clone(), "b") && !wants(Client::Claude, two, "s"));
     }
 }

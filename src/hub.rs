@@ -60,7 +60,7 @@ pub struct Selection {
 }
 
 impl Selection {
-    fn wants(&self, name: &str) -> bool {
+    pub fn wants(&self, name: &str) -> bool {
         self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == name)) && !self.except.iter().any(|n| n == name)
     }
 
@@ -88,21 +88,29 @@ fn split_list(s: &str) -> Vec<String> {
 
 /// `mcp-lazy hub [--only a,b] [--except a,b]`: what the MCP client runs.
 pub fn run(args: &[String]) -> Result<(), String> {
-    let mut sel = Selection::default();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        let (flag, inline) = match a.split_once('=') {
-            Some((f, v)) => (f, Some(v.to_string())),
-            None => (a.as_str(), None),
-        };
-        let mut value = || inline.clone().or_else(|| it.next().cloned()).ok_or(format!("{flag} needs a value"));
-        match flag {
-            "--only" => sel.only = Some(split_list(&value()?)),
-            "--except" => sel.except = split_list(&value()?),
-            _ => return Err(format!("unknown argument {a:?}; usage: mcp-lazy hub [--only a,b] [--except a,b]")),
-        }
-    }
+    let sel = Selection::from_args(args)?;
     connect::run_with(&format!("{HEADER} {}\n", sel.to_json()), "hub")
+}
+
+impl Selection {
+    /// The selection of `mcp-lazy hub ARGS`.
+    pub fn from_args(args: &[String]) -> Result<Selection, String> {
+        let mut sel = Selection::default();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let (flag, inline) = match a.split_once('=') {
+                Some((f, v)) => (f, Some(v.to_string())),
+                None => (a.as_str(), None),
+            };
+            let mut value = || inline.clone().or_else(|| it.next().cloned()).ok_or(format!("{flag} needs a value"));
+            match flag {
+                "--only" => sel.only = Some(split_list(&value()?)),
+                "--except" => sel.except = split_list(&value()?),
+                _ => return Err(format!("unknown argument {a:?}; usage: mcp-lazy hub [--only a,b] [--except a,b]")),
+            }
+        }
+        Ok(sel)
+    }
 }
 
 /// A server name as it appears in tool names: `[A-Za-z0-9_-]` only.
