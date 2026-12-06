@@ -49,17 +49,26 @@ fn hash_file(h: &mut DefaultHasher, path: &Path) {
     }
 }
 
-pub fn file_for(cache_dir: &Path, name: &str, spec: &Spec, protocol: &str) -> PathBuf {
+/// The part of the key that depends on the server's settings and files.
+fn spec_hash(spec: &Spec) -> String {
     let mut h = DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut h);
-    (&spec.command, &spec.args, &spec.env, &spec.cwd, protocol).hash(&mut h);
+    (&spec.command, &spec.args, &spec.env, &spec.cwd).hash(&mut h);
     if let Some(p) = proc::resolve_command(&spec.command) {
         hash_file(&mut h, &p);
     }
     for k in &spec.key_files {
         hash_file(&mut h, Path::new(k));
     }
-    cache_dir.join(format!("{name}-{:016x}.json", h.finish()))
+    format!("{:016x}", h.finish())
+}
+
+/// `NAME-SPEC-PROTOCOL.json`: one entry per protocol version clients speak, so
+/// sessions on different versions do not drop each other's entries.
+pub fn file_for(cache_dir: &Path, name: &str, spec: &Spec, protocol: &str) -> PathBuf {
+    let mut h = DefaultHasher::new();
+    protocol.hash(&mut h);
+    cache_dir.join(format!("{name}-{}-{:016x}.json", spec_hash(spec), h.finish()))
 }
 
 /// Start the server, record its answers, and stop it.
@@ -131,14 +140,32 @@ fn write_atomic(path: &Path, data: &Value) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+fn is_hash(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Remove `name`'s entries for other settings (and those of the old
+/// `NAME-HASH.json` format); keep the other protocol versions of `keep`.
 fn remove_stale(cache_dir: &Path, name: &str, keep: &Path) {
+    let Some(spec) =
+        keep.file_name().and_then(|f| f.to_str()).and_then(|f| f.strip_prefix(name)).and_then(|r| r.get(1..17))
+    else {
+        return;
+    };
     let Ok(entries) = fs::read_dir(cache_dir) else { return };
     for e in entries.flatten() {
         let fname = e.file_name();
         let Some(f) = fname.to_str() else { continue };
-        let Some(rest) = f.strip_prefix(name).and_then(|r| r.strip_prefix('-')) else { continue };
-        let is_ours = rest.len() == 21 && rest.ends_with(".json") && rest[..16].bytes().all(|b| b.is_ascii_hexdigit());
-        if is_ours && e.path() != keep {
+        let Some(rest) = f.strip_prefix(name).and_then(|r| r.strip_prefix('-')).and_then(|r| r.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        // Exact shapes only: `a-b-HASH.json` belongs to the server `a-b`, not `a`.
+        let stale = match rest.split_once('-') {
+            None => is_hash(rest),
+            Some((s, p)) => is_hash(s) && is_hash(p) && s != spec,
+        };
+        if stale {
             let _ = fs::remove_file(e.path());
         }
     }
@@ -203,7 +230,8 @@ impl Cache {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_name;
+    use super::{remove_stale, valid_name};
+    use std::fs;
 
     #[test]
     fn names() {
@@ -214,5 +242,28 @@ mod tests {
         assert!(!valid_name(".hidden"));
         assert!(!valid_name("a/b"));
         assert!(!valid_name("with space"));
+    }
+
+    #[test]
+    fn stale_entries() {
+        let dir = std::env::temp_dir().join(format!("mcpl-unit-stale-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (s1, s2, p1, p2) = ("0123456789abcdef", "fedcba9876543210", "00000000000000aa", "00000000000000bb");
+        let files = [
+            format!("a-{s1}-{p1}.json"),   // kept: the new entry
+            format!("a-{s1}-{p2}.json"),   // kept: another protocol version
+            format!("a-{s2}-{p1}.json"),   // gone: other settings
+            format!("a-{s1}.json"),        // gone: the old format
+            format!("a-b-{s2}-{p1}.json"), // kept: server a-b
+            format!("a-b-{s1}.json"),      // kept: server a-b, old format
+            "a-notes.json".to_string(),    // kept: not ours
+        ];
+        for f in &files {
+            fs::write(dir.join(f), "{}").unwrap();
+        }
+        remove_stale(&dir, "a", &dir.join(&files[0]));
+        let left: Vec<bool> = files.iter().map(|f| dir.join(f).exists()).collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(left, [true, true, false, false, true, true, true]);
     }
 }

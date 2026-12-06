@@ -126,13 +126,15 @@ MCP client ──stdio──▶ mcp-lazy connect NAME ──local socket──�
 
 ### The cache
 
-`~/.cache/mcp-lazy/NAME-HASH.json` holds the server's `initialize` result and its
-list answers. The hash covers the command, arguments, environment, `cwd` (not
-the session's own directory: sessions from any project share one entry), the
-protocol version the client asked for, and the modification time
-and size of the executable and of every `key_files` entry. When any of these
-changes, the server is probed once (started, asked for its lists, stopped). An
-open session whose server is not running sees the change within 30 seconds.
+`~/.cache/mcp-lazy/NAME-HASH-PROTOCOL.json` holds the server's `initialize` result
+and its list answers. The first hash covers the command, arguments, environment,
+`cwd` (not the session's own directory: sessions from any project share one
+entry), and the modification time and size of the executable and of every
+`key_files` entry; the second, the protocol version the client asked for, so
+clients that speak different versions each keep their own entry. When any of these
+changes, the server is probed once (started, asked for its lists, stopped), and
+the entries for its old settings are removed. An open session whose server is not
+running sees the change within 30 seconds.
 
 ## Install
 

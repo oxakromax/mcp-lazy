@@ -1995,3 +1995,75 @@ fn the_default_servers_json_keeps_the_plain_socket_name() {
     c.close();
     d.close();
 }
+
+// ---------------------------------------------------------------------------
+// cache entries per protocol version
+
+/// Cache files of `name` (not of a server whose name only starts with it).
+fn cache_files(w: &World, name: &str) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(w.root.join("cache/mcp-lazy"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|f| f.strip_prefix(&format!("{name}-")).is_some_and(|r| r.len() == 38 && r.ends_with(".json")))
+        .collect();
+    v.sort();
+    v
+}
+
+fn init_as(c: &mut Client, protocol: &str) -> Value {
+    let r = c.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": protocol, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+    );
+    c.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    r
+}
+
+#[test]
+fn two_protocol_versions_keep_their_own_cache_entries() {
+    let w = World::new("protocols");
+    w.servers(json!({"fake": w.fake(json!({})), "fake-x": w.named("fake-x", "x", false)}));
+    // An entry in the format of earlier versions goes once the server is probed.
+    fs::create_dir_all(w.root.join("cache/mcp-lazy")).unwrap();
+    let old = w.root.join("cache/mcp-lazy/fake-0123456789abcdef.json");
+    fs::write(&old, "{}").unwrap();
+    let mut x = w.client("fake-x");
+    init_as(&mut x, "2025-06-18");
+    let mut a = w.client("fake");
+    init_as(&mut a, "2025-06-18");
+    let mut b = w.client("fake");
+    init_as(&mut b, "2025-03-26");
+    assert_eq!(w.starts(), 2);
+    assert!(!old.exists());
+    let first = cache_files(&w, "fake");
+    assert_eq!(first.len(), 2, "{first:?}");
+    let other = cache_files(&w, "fake-x");
+    assert_eq!(other.len(), 1, "{other:?}");
+
+    // Several update checks (one a second): neither session probes again.
+    thread::sleep(Duration::from_secs(4));
+    assert_eq!(w.starts(), 2, "{}", w.log());
+    assert_eq!(cache_files(&w, "fake"), first);
+
+    // warmup finds both protocol versions cached.
+    let out = w.command_with(&["warmup", "fake"]).stdin(Stdio::null()).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.matches("already cached").count(), 2, "{text}");
+    assert_eq!(w.starts(), 2);
+
+    // A changed spec drops the entries of the old one, and leaves fake-x alone.
+    w.servers(json!({"fake": w.fake(json!({"args": ["--tools", "one"]})), "fake-x": w.named("fake-x", "x", false)}));
+    assert!(a.wait_note("notifications/tools/list_changed", Duration::from_secs(10)), "{}", w.log());
+    assert!(b.wait_note("notifications/tools/list_changed", Duration::from_secs(10)), "{}", w.log());
+    let replaced = || {
+        let now = cache_files(&w, "fake");
+        now.len() == 2 && now.iter().all(|f| !first.contains(f))
+    };
+    assert!(wait_until(Duration::from_secs(5), replaced), "{:?}", cache_files(&w, "fake"));
+    assert_eq!(cache_files(&w, "fake-x"), other);
+    a.close();
+    b.close();
+    x.close();
+}
