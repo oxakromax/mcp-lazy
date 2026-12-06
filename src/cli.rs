@@ -167,7 +167,9 @@ pub fn warmup(args: &[String]) -> Result<(), String> {
                 continue;
             }
         };
+        let mut ok = true;
         for protocol in &protocols {
+            let proto = if protocols.len() > 1 { format!(" [{protocol}]") } else { String::new() };
             let path = cache::file_for(&paths.cache_dir, name, &spec, protocol);
             if force {
                 let _ = fs::remove_file(&path);
@@ -193,15 +195,16 @@ pub fn warmup(args: &[String]) -> Result<(), String> {
                     } else {
                         format!("probed in {:.1}s", t.elapsed().as_secs_f64())
                     };
-                    let proto = if protocols.len() > 1 { format!(" [{protocol}]") } else { String::new() };
                     println!("{name}{proto}: {what} ({how})");
                 }
                 Err(e) => {
-                    failed += 1;
-                    println!("{name}: {}", e.replace('\n', "\n    "));
+                    ok = false;
+                    println!("{name}{proto}: {}", e.replace('\n', "\n    "));
                 }
             }
         }
+        // Count servers, not probes: one per protocol version.
+        failed += usize::from(!ok);
     }
     if failed > 0 {
         return Err(format!("{failed} server(s) could not be probed"));

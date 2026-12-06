@@ -2067,3 +2067,20 @@ fn two_protocol_versions_keep_their_own_cache_entries() {
     b.close();
     x.close();
 }
+
+
+#[test]
+fn warmup_counts_failed_servers_once_and_names_the_protocol() {
+    let w = World::new("warmup-fail");
+    w.servers(
+        json!({"broken": w.fake(json!({"args": ["--crash", "no region"]})), "fine": w.named("fine", "x", false)}),
+    );
+    fs::create_dir_all(w.root.join("cache/mcp-lazy")).unwrap();
+    fs::write(w.root.join("cache/mcp-lazy/protocols.json"), json!(["2025-06-18", "2025-03-26"]).to_string()).unwrap();
+    let out = w.command_with(&["warmup"]).stdin(Stdio::null()).output().unwrap();
+    let (text, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success());
+    assert!(err.contains("1 server(s) could not be probed"), "{err}");
+    assert!(text.contains("broken [2025-06-18]: ") && text.contains("broken [2025-03-26]: "), "{text}");
+    assert!(text.contains("fine [2025-03-26]: 1 tools"), "{text}");
+}
