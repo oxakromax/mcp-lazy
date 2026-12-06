@@ -618,6 +618,9 @@ With five sessions open, that is one process instead of five.
   refused while other sessions use it; `extend` keeps it up for all.
 - **One process at a time per server**: a stdio server usually handles one
   request after another, so a slow call from one session makes the others wait.
+- **A session that stops reading** (a suspended or hung client) does not hold
+  up the others: what the server sends it waits in memory, and once more than
+  32 MiB wait (`MCP_LAZY_SHARED_QUEUE_MB`) that session is disconnected.
 - Sessions share a process only when the server's settings and the MCP protocol
   version their client asked for are the same. After a change to servers.json,
   each session moves to a new process once it has no call in progress; the old
@@ -724,6 +727,7 @@ On Windows: `Get-Process mcp-lazy | Stop-Process`, then optionally remove
 | `MCP_LAZY_UPDATE_CHECK` | `30` | seconds between checks for updated servers, per session |
 | `MCP_LAZY_START_TIMEOUT` | `90` | seconds a real server gets to answer `initialize` before it is killed and the calls waiting for it fail |
 | `MCP_LAZY_AUTO_IMPORT_CHECK` | `15` | seconds between checks of the clients' files for auto-import |
+| `MCP_LAZY_SHARED_QUEUE_MB` | `32` | MiB a [shared server](#shared-servers) may have waiting for one session before that session is disconnected as not reading |
 | `MCP_LAZY_NO_UPDATE_CHECK` | unset | `1` turns off the daily check for a new mcp-lazy release |
 | `MCP_LAZY_AUTO_UPDATE` | unset | `1` installs a new release by itself instead of only saying so |
 | `MCP_LAZY_TRANSPORT` | `unix` (Windows: `tcp`) | `tcp` uses the Windows transport on Linux/macOS too (for testing) |

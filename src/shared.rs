@@ -18,18 +18,21 @@
 //!   started it, announcing the client capabilities of every attached session.
 //! * It stops after `idle_timeout` without traffic from any session, or when
 //!   the last session leaves.
+//! * What it sends a session waits in that session's own queue, written by the
+//!   session's own thread. A session with too much waiting is not reading: it
+//!   is disconnected, so it never holds up the others.
 
 use crate::daemon::{id_key, lock, server_status};
 use crate::lifetime::{self, Action};
 use crate::log::log;
 use crate::server::{self, Server, Spec, encode};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,6 +40,116 @@ use std::time::{Duration, Instant};
 pub(crate) trait Sink: Send + Sync {
     /// A message for this session, carrying the session's own ids.
     fn receive(&self, msg: Value);
+    /// Close the session's connection: it does not read what it is sent.
+    fn disconnect(&self);
+}
+
+/// How much may wait for one session before it is taken for stuck, in MiB.
+const DEFAULT_QUEUE_MB: usize = 32;
+
+fn queue_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let mb = std::env::var("MCP_LAZY_SHARED_QUEUE_MB").ok().and_then(|v| v.parse().ok());
+        mb.unwrap_or(DEFAULT_QUEUE_MB).max(1).saturating_mul(1 << 20)
+    })
+}
+
+/// About how much memory a message takes while it waits.
+fn weight(v: &Value) -> usize {
+    const NODE: usize = 32;
+    NODE + match v {
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().map(weight).sum(),
+        Value::Object(o) => o.iter().map(|(k, v)| k.len() + weight(v)).sum(),
+        _ => 0,
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    items: VecDeque<(Value, usize)>,
+    bytes: usize,
+    /// Takes no more messages; its writer ends once it is empty.
+    closed: bool,
+    /// The writer is handing one over.
+    busy: bool,
+}
+
+/// The shared server's messages for one session, in order, until the
+/// session's writer thread has handed them over.
+struct Outbox {
+    cid: u64,
+    shared: Weak<Shared>,
+    sink: Weak<dyn Sink>,
+    q: Mutex<Queue>,
+    ready: Condvar,
+}
+
+impl Outbox {
+    /// Start a session's queue and its writer. `keep` is held until the writer ends.
+    fn start(cid: u64, shared: Weak<Shared>, sink: Weak<dyn Sink>, keep: Option<Arc<dyn Sink>>) -> Arc<Outbox> {
+        let out = Arc::new(Outbox { cid, shared, sink, q: Mutex::default(), ready: Condvar::new() });
+        let o = Arc::clone(&out);
+        thread::spawn(move || o.drain(keep));
+        out
+    }
+
+    /// Queue a message. False when more than `max` bytes would wait behind
+    /// others: the queue is then emptied and closed.
+    fn push(&self, msg: Value, max: usize) -> bool {
+        let size = weight(&msg);
+        let mut q = lock(&self.q);
+        if q.closed {
+            return true;
+        }
+        // One message, however large, is not a session falling behind.
+        if !q.items.is_empty() && q.bytes.saturating_add(size) > max {
+            *q = Queue { closed: true, ..Queue::default() };
+            drop(q);
+            self.ready.notify_all();
+            return false;
+        }
+        q.bytes += size;
+        q.items.push_back((msg, size));
+        drop(q);
+        self.ready.notify_all();
+        true
+    }
+
+    fn close(&self) {
+        lock(&self.q).closed = true;
+        self.ready.notify_all();
+    }
+
+    /// Messages the session has not been handed yet.
+    fn waiting(&self) -> usize {
+        let q = lock(&self.q);
+        q.items.len() + usize::from(q.busy)
+    }
+
+    /// The session's writer: the only place that may block on a slow client.
+    fn drain(&self, _keep: Option<Arc<dyn Sink>>) {
+        loop {
+            let msg = {
+                let mut q = lock(&self.q);
+                q.busy = false;
+                loop {
+                    if let Some((m, size)) = q.items.pop_front() {
+                        q.bytes = q.bytes.saturating_sub(size);
+                        q.busy = true;
+                        break m;
+                    }
+                    if q.closed {
+                        return;
+                    }
+                    q = self.ready.wait(q).unwrap_or_else(|p| p.into_inner());
+                }
+            };
+            let Some(s) = self.sink.upgrade() else { return };
+            s.receive(msg);
+        }
+    }
 }
 
 type Map = Arc<Mutex<HashMap<String, Arc<Shared>>>>;
@@ -82,7 +195,12 @@ impl Pool {
         init_params.get("protocolVersion").map(Value::to_string).hash(&mut h);
         let key = format!("{name}-{:016x}", h.finish());
         let caps = init_params.get("capabilities").cloned().unwrap_or_else(|| json!({}));
-        let client = Client { sink, caps, last_sent: None, subs: HashSet::new() };
+        let client = |cid, shared: &Arc<Shared>| Client {
+            sink: Outbox::start(cid, Arc::downgrade(shared), sink, keep),
+            caps,
+            last_sent: None,
+            subs: HashSet::new(),
+        };
         // Attached under the pool's lock, so a server whose last session is
         // leaving right now is not picked up.
         let mut map = lock(&self.map);
@@ -90,9 +208,9 @@ impl Pool {
             let mut st = lock(&s.st);
             if !s.done.load(Ordering::SeqCst) {
                 let cid = s.next.fetch_add(1, Ordering::SeqCst);
-                st.clients.insert(cid, client);
+                st.clients.insert(cid, client(cid, s));
                 drop(st);
-                return Link { shared: Arc::clone(s), cid, _keep: keep };
+                return Link { shared: Arc::clone(s), cid };
             }
         }
         let shared = Arc::new(Shared {
@@ -109,17 +227,17 @@ impl Pool {
             done: AtomicBool::new(false),
         });
         let cid = shared.next.fetch_add(1, Ordering::SeqCst);
-        lock(&shared.st).clients.insert(cid, client);
+        lock(&shared.st).clients.insert(cid, client(cid, &shared));
         map.insert(key, Arc::clone(&shared));
         drop(map);
         let w = Arc::downgrade(&shared);
         thread::spawn(move || watch(w));
-        Link { shared, cid, _keep: keep }
+        Link { shared, cid }
     }
 }
 
 struct Client {
-    sink: Weak<dyn Sink>,
+    sink: Arc<Outbox>,
     caps: Value,
     last_sent: Option<Instant>,
     /// Resource URIs this session subscribed to.
@@ -174,12 +292,21 @@ pub(crate) struct Shared {
 }
 
 /// Messages to hand to sessions once the state lock is released.
-type Out = Vec<(Weak<dyn Sink>, Value)>;
+type Out = Vec<(Arc<Outbox>, Value)>;
 
+/// Queue each message for its session. Never waits for a session: one with
+/// too much waiting is disconnected and treated as gone.
 fn deliver(out: Out) {
-    for (sink, msg) in out {
-        if let Some(s) = sink.upgrade() {
-            s.receive(msg);
+    for (to, msg) in out {
+        if to.push(msg, queue_max()) {
+            continue;
+        }
+        if let Some(s) = to.sink.upgrade() {
+            s.disconnect();
+        }
+        if let Some(s) = to.shared.upgrade() {
+            log!("{}: disconnected a session that does not read: over {} MiB waited for it", s.name, queue_max() >> 20);
+            s.detach(to.cid);
         }
     }
 }
@@ -193,7 +320,7 @@ impl Shared {
         format!("mcp-lazy-{kind}{}", self.next.fetch_add(1, Ordering::SeqCst))
     }
 
-    fn sink(st: &St, cid: u64) -> Option<Weak<dyn Sink>> {
+    fn sink(st: &St, cid: u64) -> Option<Arc<Outbox>> {
         st.clients.get(&cid).map(|c| c.sink.clone())
     }
 
@@ -377,6 +504,7 @@ impl Shared {
     fn detach(&self, cid: u64) {
         let mut st = lock(&self.st);
         let Some(client) = st.clients.remove(&cid) else { return };
+        client.sink.close();
         let mine: Vec<String> = st.pending.iter().filter(|(_, p)| p.cid == cid).map(|(k, _)| k.clone()).collect();
         let mut to_server = Vec::new();
         for k in mine {
@@ -464,8 +592,6 @@ fn watch(w: Weak<Shared>) {
 pub(crate) struct Link {
     shared: Arc<Shared>,
     cid: u64,
-    /// Keeps the sink alive when nothing else does (the hub's per-server sinks).
-    _keep: Option<Arc<dyn Sink>>,
 }
 
 impl Drop for Link {
@@ -480,9 +606,12 @@ impl Link {
         st.live.is_some() || st.starting
     }
 
-    /// This session's requests that have not been answered yet.
+    /// This session's requests that have not been answered yet, and what the
+    /// server sent it (their answers too) that still waits to be handed over.
     pub(crate) fn in_flight(&self) -> usize {
-        lock(&self.shared.st).pending.values().filter(|p| p.cid == self.cid).count()
+        let st = lock(&self.shared.st);
+        let waiting = st.clients.get(&self.cid).map_or(0, |c| c.sink.waiting());
+        st.pending.values().filter(|p| p.cid == self.cid).count() + waiting
     }
 
     /// Whether this link serves these settings.
@@ -496,6 +625,10 @@ impl Link {
     pub(crate) fn send(&self, mut msg: Value, start: bool) -> Result<(), String> {
         let s = &self.shared;
         let mut st = lock(&s.st);
+        if !st.clients.contains_key(&self.cid) {
+            // Disconnected for not reading (see `deliver`).
+            return Err("the session was disconnected".to_string());
+        }
         let method = msg.get("method").and_then(Value::as_str).map(String::from);
         let id = msg.get("id").cloned();
         let (Some(method), Some(id)) = (method.clone(), id.clone()) else {
@@ -654,5 +787,60 @@ it stops on its own after its idle time"
         v["kept_secs"] =
             json!(st.keep_until.and_then(|k| k.checked_duration_since(Instant::now())).map(|d| d.as_secs()));
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Seen(Mutex<Vec<Value>>);
+
+    impl Sink for Seen {
+        fn receive(&self, msg: Value) {
+            lock(&self.0).push(msg);
+        }
+
+        fn disconnect(&self) {}
+    }
+
+    fn outbox(seen: &Arc<Seen>) -> Outbox {
+        let sink = Arc::downgrade(seen) as Weak<dyn Sink>;
+        Outbox { cid: 1, shared: Weak::new(), sink, q: Mutex::default(), ready: Condvar::new() }
+    }
+
+    #[test]
+    fn a_queue_hands_over_in_order_and_ends_when_closed() {
+        let seen = Arc::new(Seen::default());
+        let out = outbox(&seen);
+        for n in 0..100 {
+            assert!(out.push(json!(n), 1 << 20));
+        }
+        assert_eq!(out.waiting(), 100);
+        out.close();
+        assert!(out.push(json!("late"), 1 << 20), "dropped without complaint");
+        out.drain(None);
+        assert_eq!(*lock(&seen.0), (0..100).map(|n| json!(n)).collect::<Vec<_>>());
+        assert_eq!(out.waiting(), 0);
+    }
+
+    #[test]
+    fn a_queue_over_its_limit_is_emptied_and_closed() {
+        let seen = Arc::new(Seen::default());
+        let out = outbox(&seen);
+        let big = json!("x".repeat(5000));
+        assert!(out.push(big.clone(), 1000), "one message alone is never too much");
+        assert!(out.push(json!(1), 6000));
+        assert!(!out.push(big.clone(), 6000), "more than the limit behind the others");
+        assert!(out.push(big, 6000), "said once");
+        out.drain(None);
+        assert!(lock(&seen.0).is_empty());
+    }
+
+    #[test]
+    fn weight_counts_strings_and_nodes() {
+        assert_eq!(weight(&json!(1)), 32);
+        assert_eq!(weight(&json!({"ab": ["xyz", null]})), 32 + 2 + 32 + (32 + 3) + 32);
     }
 }

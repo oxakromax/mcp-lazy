@@ -225,6 +225,14 @@ impl Sink for HubSink {
             hub.on_server_message(&b, m, None);
         }
     }
+
+    fn disconnect(&self) {
+        if let Some(hub) = self.hub.upgrade() {
+            hub.closed.store(true, Ordering::SeqCst);
+            // Not through `writer`: the write that is stuck holds its lock.
+            let _ = hub.conn.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 impl Backend {
@@ -276,6 +284,8 @@ struct Hub {
     d: Arc<Daemon>,
     sel: Selection,
     writer: Mutex<Stream>,
+    /// The same connection, to close it while a write to it is stuck.
+    conn: Stream,
     closed: AtomicBool,
     init_params: Mutex<Option<Value>>,
     backends: Mutex<BTreeMap<String, Arc<Backend>>>,
@@ -290,10 +300,18 @@ struct Hub {
 
 pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<Stream>, writer: Stream) {
     log!("hub: new session ({})", sel.to_json());
+    let conn = match writer.try_clone() {
+        Ok(c) => c,
+        Err(e) => {
+            log!("hub: {e}");
+            return;
+        }
+    };
     let hub = Arc::new(Hub {
         d,
         sel,
         writer: Mutex::new(writer),
+        conn,
         closed: AtomicBool::new(false),
         init_params: Mutex::new(None),
         backends: Mutex::new(BTreeMap::new()),
@@ -312,7 +330,7 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<Stream>, writer: 
     hub.run(reader);
     hub.d.unregister(reg);
     hub.closed.store(true, Ordering::SeqCst);
-    let _ = lock(&hub.writer).shutdown(Shutdown::Both);
+    let _ = hub.conn.shutdown(Shutdown::Both);
     let all: Vec<Arc<Backend>> = lock(&hub.backends).values().cloned().collect();
     for b in all {
         // A server that is still starting has nobody left to start for.

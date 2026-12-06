@@ -7,7 +7,8 @@
 //! waits `ms` first; `link` also returns a resource link to `fake://N/doc`;
 //! `ask` sends the client the request `method` (default `sampling/createMessage`)
 //! and answers with what came back; `progress` sends a progress notification
-//! for the call's progress token first.
+//! for the call's progress token first; `burst` sends `count` notifications of
+//! `bytes` each first: progress for the call's token, else log messages.
 //! `--extras` adds a `greet` prompt, the resource `fake://N/doc` and the
 //! template `fake://N/item/{id}`. `--crash MSG` writes MSG to stderr and exits.
 //! `--child FILE` starts a child process that only sleeps (like the `node` that
@@ -128,6 +129,19 @@ fn main() {
                     let note = json!({"jsonrpc": "2.0", "method": "notifications/progress",
                         "params": {"progressToken": token, "progress": 1, "total": 2}});
                     writeln!(out, "{note}").ok();
+                }
+                if name == "burst" {
+                    let arg = |k: &str| msg.pointer(&format!("/params/arguments/{k}")).and_then(Value::as_u64);
+                    let fill = "x".repeat(arg("bytes").unwrap_or(1024) as usize);
+                    for n in 0..arg("count").unwrap_or(1) {
+                        let note = match msg.pointer("/params/_meta/progressToken") {
+                            Some(token) => json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                                "params": {"progressToken": token, "progress": n, "message": fill}}),
+                            None => json!({"jsonrpc": "2.0", "method": "notifications/message",
+                                "params": {"level": "info", "data": {"n": n, "fill": fill}}}),
+                        };
+                        writeln!(out, "{note}").ok();
+                    }
                 }
                 if name == "sleep" {
                     let ms = msg.pointer("/params/arguments/ms").and_then(Value::as_u64).unwrap_or(0);

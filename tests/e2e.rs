@@ -1613,3 +1613,107 @@ fn closing_the_hub_client_cancels_a_start_that_never_answers() {
     assert!(sessions(&w).is_empty(), "the session is gone");
     assert!(daemon_exits(&w), "the daemon should idle out\n{}", w.log());
 }
+
+/// A session on a raw connection that calls `tool` (so it is attached to its
+/// shared server) and from then on does not read what it is sent.
+fn silent_session(w: &World, header: &str, tool: &str) -> BufReader<Box<dyn ReadWrite>> {
+    let mut s = BufReader::new(w.raw());
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": init_params()});
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": {}}});
+    write!(s.get_mut(), "{header}\n{init}\n{call}\n").unwrap();
+    loop {
+        let mut line = String::new();
+        assert!(s.read_line(&mut line).unwrap() > 0, "the connection closed before the call was answered");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["id"] == 2 {
+            assert!(v.get("result").is_some(), "{v}");
+            return s;
+        }
+    }
+}
+
+/// `tools/call burst`: `count` log notifications of 64 KiB for every session, then the answer.
+fn burst(c: &mut Client, id: u64, count: u64) {
+    let r = c.request(id, "tools/call", json!({"name": "burst", "arguments": {"count": count, "bytes": 65536}}));
+    assert!(r.get("result").is_some(), "{r}");
+    let got: Vec<u64> = c
+        .notes
+        .iter()
+        .filter(|n| n["method"] == "notifications/message")
+        .filter_map(|n| n["params"]["data"]["n"].as_u64())
+        .collect();
+    assert_eq!(got, (0..count).collect::<Vec<_>>(), "every notification, in order");
+    c.notes.clear();
+}
+
+fn sessions(w: &World) -> Vec<Value> {
+    let out = w.command_with(&["status", "--json"]).stdin(Stdio::null()).output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    v["sessions"].as_array().cloned().unwrap_or_default()
+}
+
+/// One session of a shared server stops reading while 8 MiB are sent to every
+/// session: far more than its connection takes. The other is served all the same.
+fn a_silent_session_holds_up_nobody(test: &str, header: &str, tool: &str) {
+    let w = World::new(test);
+    w.servers(json!({"api": w.fake(json!({"shared": true}))}));
+    let mut a = w.client("api");
+    a.init();
+    let pid = pid_of(&a.call_text(2, "echo"));
+    let mut b = silent_session(&w, header, tool);
+
+    burst(&mut a, 3, 128);
+    assert_eq!(pid_of(&a.call_text(4, "echo")), pid);
+    assert_eq!(w.starts(), 2, "the probe and one shared server");
+    assert_eq!(sessions(&w).len(), 2, "the silent session is behind, not gone");
+
+    // Once it reads again it gets everything, in order.
+    let mut got = Vec::new();
+    while got.len() < 128 {
+        let mut line = String::new();
+        assert!(b.read_line(&mut line).unwrap() > 0, "closed after {} notifications", got.len());
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["method"] == "notifications/message" {
+            got.push(v.pointer("/params/data/n").and_then(Value::as_u64).unwrap());
+        }
+    }
+    assert_eq!(got, (0..128).collect::<Vec<_>>());
+    a.close();
+}
+
+#[test]
+fn a_session_that_stops_reading_does_not_stall_a_shared_server() {
+    a_silent_session_holds_up_nobody("shared-silent", "api", "echo");
+}
+
+#[test]
+fn a_hub_that_stops_reading_does_not_stall_a_shared_server() {
+    a_silent_session_holds_up_nobody("shared-silent-hub", "@hub", "api__echo");
+}
+
+#[test]
+fn a_session_too_far_behind_a_shared_server_is_disconnected() {
+    let mut w = World::new("shared-overflow");
+    w.set_env("MCP_LAZY_SHARED_QUEUE_MB", "1");
+    w.servers(json!({"api": w.fake(json!({"shared": true}))}));
+    let mut a = w.client("api");
+    a.init();
+    let pid = pid_of(&a.call_text(2, "echo"));
+    let mut b = silent_session(&w, "api", "echo");
+
+    // 16 MiB of progress for the silent session alone: far over its limit of 1 MiB.
+    let flood = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "burst",
+        "arguments": {"count": 256, "bytes": 65536}, "_meta": {"progressToken": "t"}}});
+    writeln!(b.get_mut(), "{flood}").unwrap();
+    assert_eq!(pid_of(&a.call_text(3, "echo")), pid, "answered after the flood, by the same process");
+    assert!(wait_until(Duration::from_secs(10), || sessions(&w).len() == 1), "the silent session is gone");
+    assert!(w.log().contains("disconnected a session that does not read"), "{}", w.log());
+    assert_eq!(sessions(&w)[0]["shared_by"], 1);
+    assert_eq!(pid_of(&a.call_text(4, "echo")), pid, "the shared server stayed up for the other session");
+
+    // Its connection was closed: reading it ends instead of waiting for more.
+    let mut rest = Vec::new();
+    let _ = b.read_to_end(&mut rest);
+    assert!(!String::from_utf8_lossy(&rest).contains("\"id\":3"), "its call was dropped, not answered");
+    a.close();
+}

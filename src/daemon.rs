@@ -195,6 +195,8 @@ struct Session {
     started: Instant,
     spec: Mutex<Spec>,
     writer: Mutex<Stream>,
+    /// The same connection, to close it while a write to it is stuck.
+    conn: Stream,
     live: Mutex<Option<Live>>,
     /// The client's `initialize` params, repeated to every real server start.
     init_params: Mutex<Option<Value>>,
@@ -224,6 +226,12 @@ impl Sink for Session {
             m["result"] = self.with_lifetime_tool(m["result"].take());
         }
         self.send(&m);
+    }
+
+    fn disconnect(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        // Not through `writer`: the write that is stuck holds its lock.
+        let _ = self.conn.shutdown(Shutdown::Both);
     }
 }
 
@@ -882,6 +890,7 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
                 Err(e) => return reject(reader, writer, &name, &e),
             }
         };
+        let again = writer.try_clone().map_err(|e| e.to_string())?;
         let session = Arc::new(Session {
             d: Arc::clone(&d),
             name,
@@ -889,6 +898,7 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             started: Instant::now(),
             spec: Mutex::new(spec),
             writer: Mutex::new(writer),
+            conn: again,
             live: Mutex::new(None),
             init_params: Mutex::new(None),
             served: Mutex::new(None),
@@ -911,7 +921,7 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
         session.closed.store(true, Ordering::SeqCst);
         // A server that is still starting has nobody left to start for.
         session.abort.cancel();
-        let _ = lock(&session.writer).shutdown(Shutdown::Both);
+        let _ = session.conn.shutdown(Shutdown::Both);
         drop(lock(&session.link).take());
         if let Some(l) = lock(&session.live).take() {
             l.server.finish();
