@@ -1043,6 +1043,10 @@ pub fn run() -> Result<(), String> {
         Err(fs::TryLockError::WouldBlock) => return Ok(()), // another daemon is running
         Err(fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", paths.lock.display())),
     }
+    // Started in the background by a connector: the log file is ours to rotate.
+    if std::env::var_os("MCP_LAZY_LOG_OWN").is_some() {
+        crate::log::own_file(&paths.log);
+    }
     let listener = Listener::bind(&paths)?;
     log!("listening on {} (servers: {})", listener.describe(&paths), paths.config.display());
 

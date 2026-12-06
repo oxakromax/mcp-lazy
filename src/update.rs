@@ -450,7 +450,7 @@ fn flag(name: &str) -> bool {
 }
 
 fn note(paths: &Paths, msg: &str) {
-    eprintln!("mcp-lazy: {msg}");
+    let _ = writeln!(std::io::stderr(), "mcp-lazy: {msg}");
     if let Ok(mut f) = crate::paths::open_private(&paths.log, fs::OpenOptions::new().create(true).append(true)) {
         let _ = writeln!(f, "{} {msg}", now_utc());
     }

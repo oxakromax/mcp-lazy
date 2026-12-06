@@ -4,6 +4,7 @@
 //! it wants. Starts the daemon when it is not running. Uses a couple of MB.
 
 use crate::daemon::{RUN_HEADER, SESSION_LINE};
+use crate::log;
 use crate::paths::Paths;
 use crate::transport::{self, Stream};
 use crate::{proc, update};
@@ -18,19 +19,18 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
-
 fn start_daemon(paths: &Paths) -> Result<(), String> {
     let exe = env::current_exe().map_err(|e| format!("cannot find my own executable: {e}"))?;
     crate::paths::private_dir(&paths.cache_dir).map_err(|e| e.to_string())?;
-    if fs::metadata(&paths.log).map(|m| m.len() > LOG_ROTATE_BYTES).unwrap_or(false) {
-        let _ = fs::rename(&paths.log, paths.log.with_extension("log.1"));
+    if fs::metadata(&paths.log).map(|m| m.len() > log::rotate_bytes()).unwrap_or(false) {
+        let _ = fs::rename(&paths.log, log::rotated(&paths.log));
     }
     let log = crate::paths::open_private(&paths.log, OpenOptions::new().create(true).append(true))
         .map_err(|e| e.to_string())?;
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
-    cmd.arg("daemon").stdin(Stdio::null()).stdout(log).stderr(log2);
+    // The daemon rotates the file itself (`log::own_file`); stderr stays on it for panics.
+    cmd.arg("daemon").env("MCP_LAZY_LOG_OWN", "1").stdin(Stdio::null()).stdout(log).stderr(log2);
     if env::var_os("MCP_LAZY_CONFIG").is_some_and(|v| !v.is_empty()) {
         // Made absolute: the daemon leaves this directory (see `daemon::run`).
         cmd.env("MCP_LAZY_CONFIG", &paths.config);

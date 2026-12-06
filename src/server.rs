@@ -253,7 +253,7 @@ pub fn spawn(name: &str, spec: &Spec) -> io::Result<(Server, BufReader<ChildStdo
                 if line.is_empty() {
                     continue;
                 }
-                log!("[{name}] {line}");
+                log!("[{name}] {}", crate::log::cap_line(&line));
                 let mut short: String = line.chars().take(STDERR_LINE_MAX).collect();
                 if short.len() < line.len() {
                     short.push('…');

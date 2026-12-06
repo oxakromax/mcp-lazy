@@ -91,7 +91,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("mcp-lazy: {e}");
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("mcp-lazy: {e}\n"));
             ExitCode::FAILURE
         }
     }

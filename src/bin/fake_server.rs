@@ -15,6 +15,7 @@
 //! named by FAKE_MCP_LOG as `<pid> <method> <uri>`.
 //! `--extras` adds a `greet` prompt, the resource `fake://N/doc` and the
 //! template `fake://N/item/{id}`. `--crash MSG` writes MSG to stderr and exits.
+//! `--spam N,LEN` writes N stderr lines of LEN bytes at start.
 //! `--child FILE` starts a child process that only sleeps (like the `node` that
 //! `npx` starts) and appends its pid to FILE. `--ignore-eof` keeps running after
 //! stdin closes, like a server that does not notice its client left.
@@ -48,6 +49,15 @@ fn main() {
     if let Some(msg) = args.iter().position(|a| a == "--crash").and_then(|i| args.get(i + 1)) {
         eprintln!("{msg}");
         std::process::exit(1);
+    }
+    // `--spam N,LEN`: N stderr lines of LEN bytes each, then serve as usual.
+    if let Some((n, len)) =
+        args.iter().position(|a| a == "--spam").and_then(|i| args.get(i + 1)).and_then(|v| v.split_once(','))
+    {
+        let (n, len): (usize, usize) = (n.parse().expect("--spam N"), len.parse().expect("--spam LEN"));
+        for _ in 0..n {
+            eprintln!("{}", "x".repeat(len));
+        }
     }
     if let Some(file) = args.iter().position(|a| a == "--child").and_then(|i| args.get(i + 1)) {
         let exe = env::current_exe().expect("current_exe");

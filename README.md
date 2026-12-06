@@ -719,9 +719,11 @@ Everything runs as your user, and only your user can talk to the daemon:
 
 **Where is the log?** `~/.cache/mcp-lazy/daemon.log` (on Windows
 `%LOCALAPPDATA%\mcp-lazy\daemon.log`) has the daemon's messages
-and every server's stderr. When the daemon starts and the log is over 5 MB, it is
-moved to `daemon.log.1`. The daemons of different `servers.json` files share it;
-each one's `listening on ... (servers: FILE)` line says which file it serves.
+and every server's stderr (a line over 4 KiB is cut). When the log is over 5 MB,
+at daemon start or while the daemon runs, it is moved to `daemon.log.1`. A write
+error on the log (a full disk) is ignored, never fatal. The daemons of different
+`servers.json` files share it; each one's `listening on ... (servers: FILE)` line
+says which file it serves.
 
 **A server fails to connect.** The client shows mcp-lazy's error, with a likely
 cause and the server's last stderr lines. `mcp-lazy warmup NAME` shows the same

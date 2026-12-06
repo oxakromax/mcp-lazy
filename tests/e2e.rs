@@ -2303,3 +2303,59 @@ fn the_cache_and_the_daemon_log_are_private() {
     }
     assert!(names.iter().any(|n| n.starts_with("fake-") && n.ends_with(".json")), "{names:?}");
 }
+
+#[test]
+fn the_daemon_log_rotates_while_the_daemon_runs() {
+    let mut w = World::new("log-rotate");
+    w.set_env("MCP_LAZY_LOG_ROTATE_BYTES", "4000");
+    w.set_env("MCP_LAZY_DAEMON_IDLE", "30");
+    let spam = json!({"command": FAKE, "args": ["--spam", "40,200"]});
+    w.servers(json!({"fake": w.fake(json!({})), "noisy": spam}));
+    let mut c = w.client("noisy");
+    c.init();
+    let _ = c.tool_names(2);
+    let log = w.root.join("cache/mcp-lazy/daemon.log");
+    let old = w.root.join("cache/mcp-lazy/daemon.log.1");
+    // 40 lines of 200 bytes are 8 KB: the daemon moved the log aside by itself.
+    assert!(wait_until(Duration::from_secs(5), || old.exists()), "{}", w.log());
+    let size = |p: &Path| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    assert!(size(&old) >= 4000 && size(&log) < 4000 + 400, "{} {}", size(&old), size(&log));
+    // And it keeps serving.
+    let mut d = w.client("fake");
+    d.init();
+    assert_eq!(d.tool_names(2), ["echo", "sleep"]);
+    c.close();
+    d.close();
+}
+
+#[test]
+fn a_long_server_stderr_line_is_cut_in_the_log() {
+    let w = World::new("log-cap");
+    w.servers(json!({"noisy": {"command": FAKE, "args": ["--spam", "1,20000"]}}));
+    let mut c = w.client("noisy");
+    c.init();
+    let _ = c.tool_names(2);
+    assert!(wait_until(Duration::from_secs(5), || w.log().contains("[cut: ")), "{}", w.log().len());
+    assert!(w.log().len() < 10_000, "{}", w.log().len());
+    c.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_daemon_survives_a_log_that_cannot_be_written() {
+    let w = World::new("log-full");
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    let mut daemon = w.command_with(&["daemon"]);
+    daemon
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::OpenOptions::new().write(true).open("/dev/full").unwrap());
+    let mut daemon = daemon.spawn().unwrap();
+    assert!(wait_until(Duration::from_secs(5), || w.root.join("run/mcp-lazy.sock").exists()));
+    let mut c = w.client("fake");
+    c.init();
+    assert_eq!(c.tool_names(2), ["echo", "sleep"]);
+    assert!(daemon.try_wait().unwrap().is_none(), "the daemon died");
+    c.close();
+    let _ = daemon.wait();
+}
