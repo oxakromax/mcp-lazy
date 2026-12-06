@@ -13,7 +13,7 @@
 //! `exit` ends the process without answering.
 //! `resources/subscribe` and `resources/unsubscribe` are appended to the file
 //! named by FAKE_MCP_LOG as `<pid> <method> <uri>`.
-//! `--paged` lists the tools in two pages.
+//! `--paged` lists the tools in two pages; the tool `argv` answers its own arguments.
 //! `--extras` adds a `greet` prompt, the resource `fake://N/doc` and the
 //! template `fake://N/item/{id}`. `--crash MSG` writes MSG to stderr and exits.
 //! `--spam N,LEN` writes N stderr lines of LEN bytes at start.
@@ -210,7 +210,10 @@ fn main() {
                     let ms = msg.pointer("/params/arguments/ms").and_then(Value::as_u64).unwrap_or(0);
                     thread::sleep(Duration::from_millis(ms));
                 }
-                let text = format!("pid={} server={label} tool={name}", std::process::id());
+                let mut text = format!("pid={} server={label} tool={name}", std::process::id());
+                if name == "argv" {
+                    text = format!("{args:?}"); // what the server was started with
+                }
                 let mut content = vec![json!({"type": "text", "text": text})];
                 if name == "link" {
                     content.push(json!({"type": "resource_link", "uri": doc, "name": "doc"}));

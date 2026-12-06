@@ -2445,3 +2445,24 @@ fn paginated_tools_list_holds_the_lifetime_tool_once() {
     assert!(names.contains(&"echo".to_string()) && names.contains(&"sleep".to_string()), "{names:?}");
     c.close();
 }
+
+
+#[test]
+fn run_passes_the_command_arguments_literally() {
+    let w = World::new("runlit");
+    w.servers(json!({}));
+    let secret = w.root.join("secret");
+    fs::write(&secret, "contents\n").unwrap();
+    let file_arg = format!("{{file:{}}}", secret.display());
+    let mut cmd =
+        w.command_with(&["run", "--", FAKE, "--tools", "argv", "${NOT_SET_ANYWHERE}", "price is ${HOME}", &file_arg]);
+    cmd.env("HOME", "/somewhere/else");
+    let mut c = w.spawn(cmd);
+    c.init();
+    let text = c.call_text(2, "argv");
+    for lit in ["${NOT_SET_ANYWHERE}", "price is ${HOME}", &file_arg] {
+        assert!(text.contains(&format!("{lit:?}")), "{lit} missing in {text}");
+    }
+    assert!(!text.contains("/somewhere/else") && !text.contains("contents"), "{text}");
+    c.close();
+}

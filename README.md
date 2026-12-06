@@ -483,7 +483,9 @@ client started the daemon; in an editor prefer `{file:...}` for secrets.
 server, the way the client would have started it, so servers that read
 `GITHUB_TOKEN` from the client's `env` block or work on "the current project"
 keep working. The cache entry depends on the command, its arguments and the
-working directory, not on the environment. Updates are noticed as for `connect`,
+working directory, not on the environment. The command and its arguments are passed
+exactly as given: `${...}` and `{file:...}` are not expanded (only `servers.json`
+entries are). Updates are noticed as for `connect`,
 but there is no `servers.json` entry to change: edit the client's config instead.
 (`connect` and `hub` pass the working directory too, for entries without `cwd`,
 but not the environment, and their cache entry does not depend on it.)

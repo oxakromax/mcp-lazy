@@ -126,6 +126,15 @@ impl Spec {
     }
 
     pub fn from_json_with(v: &Value, var: &dyn Fn(&str) -> Option<String>) -> Result<Spec, String> {
+        Spec::parse(v, &|s| expand(s, var))
+    }
+
+    /// Parse an entry whose strings are used as written (`mcp-lazy run`).
+    pub fn from_json_literal(v: &Value) -> Result<Spec, String> {
+        Spec::parse(v, &|s| Ok(s.to_string()))
+    }
+
+    fn parse(v: &Value, expand: &dyn Fn(&str) -> Result<String, String>) -> Result<Spec, String> {
         let obj = v.as_object().ok_or("must be an object")?;
         let strings = |key: &str| -> Result<Vec<String>, String> {
             match obj.get(key) {
@@ -141,22 +150,22 @@ impl Spec {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or("`command` (a string) is required")?;
-        let command = expand(command, var).map_err(|e| format!("command: {e}"))?;
+        let command = expand(command).map_err(|e| format!("command: {e}"))?;
         let args = strings("args")?
             .iter()
-            .map(|a| expand(a, var))
+            .map(|a| expand(a))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("args: {e}"))?;
         let mut env = BTreeMap::new();
         if let Some(e) = obj.get("env") {
             for (k, v) in e.as_object().ok_or("`env` must be an object")? {
                 let raw = v.as_str().ok_or("`env` values must be strings")?;
-                env.insert(k.clone(), expand(raw, var).map_err(|e| format!("env {k}: {e}"))?);
+                env.insert(k.clone(), expand(raw).map_err(|e| format!("env {k}: {e}"))?);
             }
         }
         let cwd = match obj.get("cwd") {
             None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(expand(s, var).map_err(|e| format!("cwd: {e}"))?),
+            Some(Value::String(s)) => Some(expand(s).map_err(|e| format!("cwd: {e}"))?),
             Some(_) => return Err("`cwd` must be a string".into()),
         };
         let idle_timeout = match obj.get("idle_timeout") {

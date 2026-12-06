@@ -865,8 +865,8 @@ fn adhoc_spec(json: &str) -> Result<(String, Spec), String> {
     if let Some(o) = spec_json.as_object_mut() {
         o.remove("env");
     }
-    let lookup = |k: &str| base.get(k).cloned();
-    let mut spec = Spec::from_json_with(&spec_json, &lookup)?;
+    // The client already resolved these: nothing is expanded.
+    let mut spec = Spec::from_json_literal(&spec_json)?;
     spec.base_env = Some(base);
     // Its environment is the client's own: never mix it with another client's.
     spec.shared = false;
