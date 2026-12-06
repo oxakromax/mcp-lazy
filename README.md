@@ -319,8 +319,13 @@ two clients can share one entry. If the file already has an `mcp-lazy hub`
 entry, a server that hub offers is moved to `servers.json` and its entry is
 removed instead of rewritten (`move  NAME: ... (served by hub)`), so its tools
 are not listed twice. Key order and everything else in the file stay
-as they were; a timestamped backup is kept next to it. Restart the client's
-sessions afterwards.
+as they were; a timestamped backup is kept next to it. If the client's file is a
+symbolic link (dotfiles managed with stow or chezmoi), it stays a link: the file it
+points to is the one rewritten, and the backup goes next to the link. A link that
+leads nowhere is refused. `servers.json`, `settings.json` and the backups are
+created readable only by you (`0600`, in a `0700` directory), since they hold the
+tokens moved out of the client's file; the client's own file keeps its permissions.
+Restart the client's sessions afterwards.
 
 ### 3. Optional: import new servers automatically
 

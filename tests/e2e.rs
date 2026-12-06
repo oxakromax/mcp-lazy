@@ -2520,3 +2520,107 @@ fn import_creates_private_files_and_keeps_the_clients_mode() {
     assert_eq!(mode_of(&dir.join("settings.json")), 0o600);
     assert!(fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp")));
 }
+
+
+#[cfg(unix)]
+#[test]
+fn import_through_a_symlinked_client_config_updates_the_real_file() {
+    let w = World::new("import-symlink");
+    w.servers(json!({}));
+    let dotfiles = w.root.join("dotfiles");
+    fs::create_dir_all(&dotfiles).unwrap();
+    let real = dotfiles.join("cursor-mcp.json");
+    let old = json!({"mcpServers": {"cu": {"command": FAKE, "args": ["--tools", "c"]}}}).to_string();
+    fs::write(&real, &old).unwrap();
+    let link = w.root.join("cursor-link.json");
+    std::os::unix::fs::symlink("dotfiles/cursor-mcp.json", &link).unwrap();
+
+    let out = w.command_with(&["import", "cursor", "--write", "--file", link.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is still a link");
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("dotfiles/cursor-mcp.json"));
+    assert_eq!(read(&real)["mcpServers"]["cu"], json!({"command": LAZY, "args": ["connect", "cu"]}));
+    assert_eq!(read(&w.root.join("config/mcp-lazy/servers.json"))["cu"]["args"], json!(["--tools", "c"]));
+    let backups: Vec<PathBuf> = fs::read_dir(&w.root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains(".bak-mcp-lazy-"))
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert!(!fs::symlink_metadata(&backups[0]).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&backups[0]).unwrap(), old, "the backup holds the old content");
+    assert_eq!(fs::read_dir(&dotfiles).unwrap().count(), 1, "nothing else lands in the dotfiles repo");
+    // A link to a link, with a mode the real file keeps.
+    chmod(&real, 0o640);
+    let outer = w.root.join("outer.json");
+    std::os::unix::fs::symlink(&link, &outer).unwrap();
+    let mut doc = read(&real);
+    doc["mcpServers"]["two"] = json!({"command": FAKE, "args": ["--tools", "t"]});
+    fs::write(&real, doc.to_string()).unwrap();
+    let out = w.command_with(&["import", "cursor", "--write", "--file", outer.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(fs::symlink_metadata(&outer).unwrap().file_type().is_symlink());
+    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(read(&real)["mcpServers"]["two"]["args"], json!(["connect", "two"]));
+    assert_eq!(mode_of(&real), 0o640);
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_import_keeps_a_symlinked_client_config_a_link() {
+    let w = World::new("autoimport-symlink");
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    let real = w.root.join("dotfiles/claude.json");
+    fs::create_dir_all(real.parent().unwrap()).unwrap();
+    fs::write(&real, json!({"mcpServers": {}}).to_string()).unwrap();
+    let claude = w.root.join(".claude.json");
+    std::os::unix::fs::symlink(&real, &claude).unwrap();
+    let out = w.command_with(&["auto-import", "claude"]).stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let mut c = w.client("fake");
+    c.init();
+    let mut doc = read(&real);
+    doc["mcpServers"]["late"] = json!({"type": "stdio", "command": FAKE, "args": ["--tools", "l"], "env": {}});
+    fs::write(&real, doc.to_string()).unwrap();
+    let moved = wait_until(Duration::from_secs(10), || read(&real)["mcpServers"]["late"]["command"] == LAZY);
+    assert!(moved, "not imported: {}\n{}", read(&real), w.log());
+    assert!(fs::symlink_metadata(&claude).unwrap().file_type().is_symlink(), "still a link");
+    assert_eq!(read(&claude)["mcpServers"]["late"]["args"], json!(["connect", "late"]));
+    c.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn import_refuses_a_dangling_or_looping_symlink() {
+    let w = World::new("import-badlinks");
+    w.servers(json!({}));
+    let target = w.root.join("nowhere/mcp.json");
+    let dangling = w.root.join("dangling.json");
+    std::os::unix::fs::symlink(&target, &dangling).unwrap();
+    let (a, b) = (w.root.join("a.json"), w.root.join("b.json"));
+    std::os::unix::fs::symlink(&b, &a).unwrap();
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+    for bad in [&dangling, &a] {
+        let out = w.command_with(&["import", "cursor", "--write", "--file", bad.to_str().unwrap()]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("symbolic link"), "{err}");
+    }
+    assert!(!target.exists() && !target.parent().unwrap().exists(), "nothing written through the link");
+
+    // The same for mcp-lazy's own files.
+    let client = w.root.join("cursor.json");
+    fs::write(&client, json!({"mcpServers": {"s": {"command": FAKE}}}).to_string()).unwrap();
+    let servers = w.root.join("config/mcp-lazy/servers.json");
+    fs::remove_file(&servers).ok();
+    let gone = w.root.join("gone/servers.json");
+    std::os::unix::fs::symlink(&gone, &servers).unwrap();
+    let before = fs::read_to_string(&client).unwrap();
+    let out = w.command_with(&["import", "cursor", "--write", "--file", client.to_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("symbolic link"));
+    assert_eq!(fs::read_to_string(&client).unwrap(), before, "the client's file is untouched");
+    assert!(!gone.parent().unwrap().exists());
+    assert!(
+        fs::read_dir(&w.root).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".bak-mcp-lazy"))
+    );
+}

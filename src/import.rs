@@ -350,6 +350,18 @@ fn json_text(v: &Value) -> Result<String, String> {
     Ok(text)
 }
 
+/// Where a write must land: the file a symbolic link points to (dotfiles managed with
+/// stow or chezmoi), so that renaming over it does not replace the link. A link that
+/// leads nowhere is an error: writing would create a file somewhere unexpected.
+fn resolve(path: &Path) -> Result<PathBuf, String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path).map_err(|e| {
+            format!("{}: a symbolic link that does not lead to a file ({e}); fix or remove the link", path.display())
+        }),
+        _ => Ok(path.to_path_buf()),
+    }
+}
+
 /// Copy a file as one of mcp-lazy's own (0600), whatever mode the original has.
 fn backup_file(from: &Path, to: &Path) -> Result<(), String> {
     let bytes = fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
@@ -395,6 +407,7 @@ fn create_temp(path: &Path) -> Result<(fs::File, PathBuf), String> {
 /// Write a temporary file and rename it over `path`, so readers never see half a file.
 /// `private` files end up 0600; the others keep the permissions of the file they replace.
 fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+    let path = &resolve(path)?;
     if let Some(dir) = path.parent() {
         if private {
             create_private_dir(dir)?;
@@ -465,6 +478,9 @@ fn import_once(client: Client, opts: &Options, path: &Path) -> Result<Option<Rep
     };
     let paths = Paths::new()?;
     let exe = env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
+    // Fail on a link that leads nowhere before anything is written, backup included.
+    resolve(path)?;
+    resolve(&paths.config)?;
     let before = stamp(path).ok_or_else(|| format!("{} not found", path.display()))?;
     let mut doc = read_json(path)?;
     let mut servers = if paths.config.exists() { read_json(&paths.config)? } else { json!({}) };
