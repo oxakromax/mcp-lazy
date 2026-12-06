@@ -83,6 +83,8 @@ pub fn status(args: &[String]) -> Result<(), String> {
         if sessions.len() == 1 { "" } else { "s" }
     );
     let mut rows: Vec<[String; 7]> = Vec::new();
+    // Servers that failed to start: (name, error), shown under the table.
+    let mut errors: Vec<(String, String)> = Vec::new();
     let mut total_kb = 0u64;
     // A shared server shows up once per session that uses it: count its memory once.
     let mut counted = std::collections::HashSet::new();
@@ -97,6 +99,9 @@ pub fn status(args: &[String]) -> Result<(), String> {
             for b in s["servers"].as_array().into_iter().flatten() {
                 add(b);
                 rows.push(row("hub", b["name"].as_str().unwrap_or("?"), b));
+                if let Some(e) = b["error"].as_str() {
+                    errors.push((b["name"].as_str().unwrap_or("?").to_string(), e.to_string()));
+                }
             }
         } else {
             add(s);
@@ -105,6 +110,9 @@ pub fn status(args: &[String]) -> Result<(), String> {
                 None => s["name"].as_str().unwrap_or("?").to_string(),
             };
             rows.push(row(kind, &name, s));
+            if let Some(e) = s["error"].as_str() {
+                errors.push((name, e.to_string()));
+            }
         }
     }
     if rows.is_empty() {
@@ -129,6 +137,12 @@ pub fn status(args: &[String]) -> Result<(), String> {
             })
             .collect();
         println!("{}", line.join("  ").trim_end());
+    }
+    if !errors.is_empty() {
+        println!();
+    }
+    for (name, e) in &errors {
+        println!("{name}: {}", e.replace('\n', "\n    "));
     }
     let running = rows.iter().filter(|r| r[2] == "running").count();
     println!("\n{running} of {} servers running, {} in total.", rows.len(), memory(Some(total_kb)));

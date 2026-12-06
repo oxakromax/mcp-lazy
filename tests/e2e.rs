@@ -2137,3 +2137,36 @@ fn the_hub_does_not_relaunch_a_failing_server_on_every_check() {
     h.close();
     g.close();
 }
+
+
+#[test]
+fn status_shows_a_server_that_failed_to_start() {
+    let w = World::new("status-failed");
+    w.servers(json!({"ok": w.named("ok", "one", false), "bad": broken(&w, "bad")}));
+    let mut c = w.client("bad");
+    let r = c.request(1, "initialize", init_params());
+    assert!(r.get("error").is_some(), "{r}");
+    let mut h = w.hub(&[]);
+    h.init();
+
+    let out = w.command_with(&["status", "--json"]).stdin(Stdio::null()).output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sessions = v["sessions"].as_array().unwrap();
+    let conn = sessions.iter().find(|s| s["kind"] == "connect").unwrap();
+    assert_eq!(conn["state"], "failed", "{v}");
+    assert!(conn["error"].as_str().unwrap_or_default().contains("You must specify a region."), "{v}");
+    let hub = sessions.iter().find(|s| s["kind"] == "hub").unwrap();
+    let server = |n: &str| hub["servers"].as_array().unwrap().iter().find(|s| s["name"] == n).unwrap().clone();
+    assert_eq!(server("bad")["state"], "failed", "{v}");
+    assert!(server("bad")["error"].as_str().unwrap_or_default().contains("You must specify a region."), "{v}");
+    assert_eq!(server("ok")["state"], "sleeping", "{v}");
+    assert!(server("ok").get("error").is_none(), "{v}");
+
+    let table = w.command_with(&["status"]).stdin(Stdio::null()).output().unwrap();
+    let text = String::from_utf8_lossy(&table.stdout);
+    assert_eq!(text.lines().filter(|l| l.contains(" bad ") && l.contains(" failed ")).count(), 2, "{text}");
+    assert!(text.contains("bad: ") && text.contains("You must specify a region."), "{text}");
+    assert!(text.contains("0 of 3 servers running"), "{text}");
+    c.close();
+    h.close();
+}

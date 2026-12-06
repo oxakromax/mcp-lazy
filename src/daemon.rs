@@ -394,11 +394,16 @@ impl Session {
         let spec = lock(&self.spec).clone();
         let shared = lock(&self.link).as_ref().map(Link::status_json);
         let starting = lock(&self.starting).is_some();
+        let params = lock(&self.init_params).clone();
+        let failure = params.and_then(|p| self.d.cache.failure(&self.d.paths.cache_dir, &self.name, &spec, &p));
         let mut v = match (shared, lock(&self.live).as_ref()) {
             (Some(v), _) => v,
             (None, Some(l)) => server_status(l.server.pid(), l.last, l.in_flight.len()),
             (None, None) if starting => json!({"state": "starting"}),
-            (None, None) => json!({"state": "sleeping"}),
+            (None, None) => match failure {
+                Some(f) => json!({"state": "failed", "error": f.error}),
+                None => json!({"state": "sleeping"}),
+            },
         };
         v["shared"] = json!(spec.shared);
         v["kind"] = json!(if self.adhoc { "run" } else { "connect" });

@@ -497,10 +497,18 @@ KIND     SERVER                         STATE     PID     MEMORY    IDLE    CALL
 connect  gridcraft                      running   51022   9.4 MB    1m 12s  0
 run      run-npx-7a58e8d6 (npx -y ...)  running   51190   86.2 MB   12s     1
 connect  effectcraft                    sleeping  -       -         -       -
+hub      aws-mcp                        failed    -       -         -       -
 ...
+
+aws-mcp: initialize failed: {"code":-32603,"message":"You must specify a region."}
 
 2 of 14 servers running, 95.6 MB in total.
 ```
+
+A server is `running`, `sleeping` (not running; the next call starts it),
+`starting` (hub only), or `failed`: it could not be started and asked for its
+lists, so the client gets none of its tools; the last error is shown under the
+table (`"error"` in `status --json`).
 
 Memory includes the server's child processes (an `npx` server is mostly its
 `node` child). It is read from `/proc`, so it shows `-` on systems without it.

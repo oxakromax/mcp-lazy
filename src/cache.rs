@@ -176,6 +176,7 @@ fn remove_stale(cache_dir: &Path, name: &str, keep: &Path) {
 /// The last failed probe of one cache entry.
 #[derive(Clone)]
 pub struct Failure {
+    pub error: String,
     pub at: Instant,
     /// Failed probes in a row.
     pub attempts: u32,
@@ -237,6 +238,13 @@ impl Cache {
         self.load_after(cache_dir, name, spec, init_params, Some(base))
     }
 
+    /// The last failed probe of the entry these settings use, if it has not worked since.
+    pub fn failure(&self, cache_dir: &Path, name: &str, spec: &Spec, init_params: &Value) -> Option<Failure> {
+        let protocol = init_params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
+        let path = file_for(cache_dir, name, spec, protocol);
+        self.failures.lock().unwrap_or_else(|p| p.into_inner()).get(&path).cloned()
+    }
+
     fn load_after(
         &self,
         cache_dir: &Path,
@@ -275,7 +283,7 @@ impl Cache {
             Err(e) => {
                 let mut failures = self.failures.lock().unwrap_or_else(|p| p.into_inner());
                 let attempts = failures.get(&path).map_or(0, |f| f.attempts) + 1;
-                failures.insert(path, Failure { at: Instant::now(), attempts });
+                failures.insert(path, Failure { error: e.clone(), at: Instant::now(), attempts });
                 return Err(e);
             }
         };
@@ -333,7 +341,9 @@ mod tests {
 
     #[test]
     fn backoff_doubles_up_to_a_cap() {
-        let wait = |attempts| Failure { at: Instant::now(), attempts }.backoff(Duration::from_secs(30)).as_secs();
+        let wait = |attempts| {
+            Failure { error: String::new(), at: Instant::now(), attempts }.backoff(Duration::from_secs(30)).as_secs()
+        };
         assert_eq!([wait(1), wait(2), wait(3), wait(7), wait(40)], [30, 60, 120, 1800, 1800]);
     }
 }

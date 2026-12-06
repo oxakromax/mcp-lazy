@@ -422,6 +422,7 @@ impl Hub {
 
     fn status_json(&self) -> Value {
         let backends: Vec<Arc<Backend>> = lock(&self.backends).values().cloned().collect();
+        let params = lock(&self.init_params).clone();
         let servers: Vec<Value> = backends
             .iter()
             .map(|b| {
@@ -431,7 +432,13 @@ impl Hub {
                     (Some(v), _) => v,
                     (None, Some(l)) => crate::daemon::server_status(l.server.pid(), l.last, l.in_flight.len()),
                     (None, None) if st.starting => json!({"state": "starting"}),
-                    (None, None) => json!({"state": "sleeping"}),
+                    (None, None) => {
+                        let d = &self.d;
+                        match params.as_ref().and_then(|p| d.cache.failure(&d.paths.cache_dir, &b.name, &st.spec, p)) {
+                            Some(f) => json!({"state": "failed", "error": f.error}),
+                            None => json!({"state": "sleeping"}),
+                        }
+                    }
                 };
                 v["name"] = json!(b.name);
                 v["shared"] = json!(st.spec.shared);
