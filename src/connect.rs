@@ -40,6 +40,8 @@ fn start_daemon(paths: &Paths) -> Result<(), String> {
 }
 
 fn connect(paths: &Paths) -> Result<Stream, String> {
+    // Starting a daemon would not make an unsafe runtime directory safe.
+    transport::refused(paths)?;
     if let Ok(s) = transport::connect(paths) {
         return Ok(s);
     }
@@ -48,6 +50,7 @@ fn connect(paths: &Paths) -> Result<Stream, String> {
     let mut started = Instant::now();
     loop {
         thread::sleep(Duration::from_millis(25));
+        transport::refused(paths)?;
         match transport::connect(paths) {
             Ok(s) => return Ok(s),
             Err(e) if Instant::now() >= deadline => {

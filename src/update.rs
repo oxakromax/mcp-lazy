@@ -370,6 +370,9 @@ pub fn install(release: &Release) -> Result<PathBuf, String> {
 
 /// Ask the running daemon to hand over to the new binary.
 pub fn retire_daemon(paths: &Paths) -> &'static str {
+    if transport::refused(paths).is_err() {
+        return "the daemon's runtime directory is not safe to use; `mcp-lazy status` says why";
+    }
     let Ok(mut s) = transport::connect(paths) else { return "no daemon was running" };
     if s.write_all(format!("{}\n", daemon::RETIRE).as_bytes()).is_err() {
         return "the daemon did not answer; it will be replaced after it idles out";

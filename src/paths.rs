@@ -8,6 +8,9 @@
 
 use crate::sha256;
 use std::env;
+#[cfg(unix)]
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub struct Paths {
@@ -88,10 +91,73 @@ impl Paths {
         })
     }
 
-    /// The directory holding the socket (created 0700 when it is the /tmp fallback).
+    /// The directory holding the socket (see `check_private_dir`).
     pub fn runtime_dir(&self) -> PathBuf {
         self.socket.parent().map(PathBuf::from).unwrap_or_else(env::temp_dir)
     }
+}
+
+#[cfg(unix)]
+fn euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid(2) takes nothing, always succeeds and has no memory effects.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn refuse(path: &Path, problem: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "refusing to use {}: it {problem} (the daemon's socket must be yours, in a directory of yours that \
+             no one else can change). Remove it, or set XDG_RUNTIME_DIR to a directory only you can write to",
+            path.display()
+        ),
+    )
+}
+
+/// The runtime directory must be a real directory (not a symlink) of this user
+/// that no one else can write to: whoever can change it can replace the socket
+/// and read what connectors send, `run`'s whole environment included. A missing
+/// directory is `NotFound`; any other refusal is `PermissionDenied`.
+pub fn check_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::symlink_metadata(dir)?;
+        if m.file_type().is_symlink() {
+            return Err(refuse(dir, "is a symbolic link"));
+        }
+        if !m.is_dir() {
+            return Err(refuse(dir, "is not a directory"));
+        }
+        if m.uid() != euid() {
+            return Err(refuse(dir, &format!("belongs to uid {}, not to you (uid {})", m.uid(), euid())));
+        }
+        if m.mode() & 0o022 != 0 {
+            return Err(refuse(dir, &format!("can be written by other users (mode {:o})", m.mode() & 0o7777)));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// The socket (or endpoint file) found in the runtime directory must be this user's.
+pub fn check_own_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::symlink_metadata(path)?;
+        if m.uid() != euid() {
+            return Err(refuse(path, &format!("belongs to uid {}, not to you (uid {})", m.uid(), euid())));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -107,5 +173,24 @@ mod tests {
         assert!(a.len() == 17 && a.starts_with("mcp-lazy-"), "{a}");
         assert_eq!(a, daemon_name(Path::new("/work/a/servers.json"), default));
         assert_ne!(a, daemon_name(Path::new("/work/b/servers.json"), default));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn someone_elses_directory_and_files_are_refused() {
+        if euid() == 0 {
+            return; // root owns `/`; the e2e tests cover the other refusals
+        }
+        for e in [check_private_dir(Path::new("/")).unwrap_err(), check_own_file(Path::new("/")).unwrap_err()] {
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            assert!(e.to_string().contains("belongs to uid 0"), "{e}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_directory_is_not_found() {
+        let e = check_private_dir(Path::new("/nonexistent/mcp-lazy-test")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
     }
 }

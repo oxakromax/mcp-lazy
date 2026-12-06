@@ -116,8 +116,26 @@ impl Write for Stream {
     }
 }
 
-/// Connect to a running daemon. Fails (without starting one) when none is listening.
+/// Whether the endpoint can be trusted: it must be this user's, in a directory
+/// no other user can change (see `paths::check_private_dir`). `NotFound` when
+/// there is none yet.
+fn check(paths: &Paths) -> io::Result<()> {
+    crate::paths::check_private_dir(&paths.runtime_dir())?;
+    crate::paths::check_own_file(&endpoint(paths))
+}
+
+/// The reason `check` refuses the endpoint; Ok when it is fine or not there yet.
+pub fn refused(paths: &Paths) -> Result<(), String> {
+    match check(paths) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Connect to a running daemon. Fails (without starting one) when none is listening,
+/// and before anything is sent when `check` refuses the endpoint.
 pub fn connect(paths: &Paths) -> io::Result<Stream> {
+    check(paths)?;
     #[cfg(unix)]
     if !use_tcp() {
         return UnixStream::connect(&paths.socket).map(Stream::Unix);

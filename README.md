@@ -694,7 +694,15 @@ With five sessions open, that is one process instead of five.
 Everything runs as your user, and only your user can talk to the daemon:
 
 - **Linux, macOS:** the socket is created with mode `0600` inside
-  `$XDG_RUNTIME_DIR` (or a `0700` folder in the temp dir).
+  `$XDG_RUNTIME_DIR`, or, when that is not set, in `mcp-lazy-$USER` in the temp
+  dir, which the daemon creates with mode `0700`. Before using that directory,
+  the daemon and every command that talks to it (`connect`, `run`, `hub`,
+  `status`, `keep`, `stop`, and `update` when it hands over) check that it is a
+  real directory (not a symlink), owned by you and not writable by anyone else,
+  and that the socket is yours; otherwise they stop with an error and send
+  nothing. That stops another user who created `/tmp/mcp-lazy-$USER` first from
+  putting their own socket in its place. Remove such a directory, or set
+  `XDG_RUNTIME_DIR` to one of your own.
 - **Windows:** the daemon listens on `127.0.0.1` on a port the system picks and
   writes `PORT TOKEN` to `%LOCALAPPDATA%\mcp-lazy\run\mcp-lazy.endpoint`
   (`mcp-lazy-HASH.endpoint` for another `servers.json`), a folder only you (and

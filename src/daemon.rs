@@ -1025,13 +1025,15 @@ pub fn run() -> Result<(), String> {
     let paths = Paths::new()?;
     leave_start_dir();
     let runtime = paths.runtime_dir();
-    if !runtime.exists() {
+    if fs::symlink_metadata(&runtime).is_err() {
         let mut b = fs::DirBuilder::new();
         b.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
         b.create(&runtime).map_err(|e| e.to_string())?;
     }
+    // Also when it was there already: another user may have made it first.
+    crate::paths::check_private_dir(&runtime).map_err(|e| e.to_string())?;
     fs::create_dir_all(&paths.cache_dir).map_err(|e| e.to_string())?;
 
     let lockfile = OpenOptions::new()

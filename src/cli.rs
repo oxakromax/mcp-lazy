@@ -56,6 +56,7 @@ pub fn status(args: &[String]) -> Result<(), String> {
         _ => return Err("usage: mcp-lazy status [--json]".into()),
     };
     let paths = Paths::new()?;
+    transport::refused(&paths)?;
     let Ok(mut sock) = transport::connect(&paths) else {
         if as_json {
             println!("{}", json!({"running": false}));
@@ -239,6 +240,7 @@ pub fn lifetime(cmd: &str, args: &[String]) -> Result<(), String> {
         return Err(format!("at most {}h", max / 3600));
     }
     let paths = Paths::new()?;
+    transport::refused(&paths)?;
     let mut sock = transport::connect(&paths).map_err(|_| "the mcp-lazy daemon is not running".to_string())?;
     let req = json!({"server": server, "action": cmd, "secs": secs});
     sock.write_all(format!("{CONTROL_HEADER}{req}\n").as_bytes()).map_err(|e| e.to_string())?;

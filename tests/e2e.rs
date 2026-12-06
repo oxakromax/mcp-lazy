@@ -35,6 +35,9 @@ impl World {
         for d in ["config/mcp-lazy", "cache", "run"] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
+        // Whatever the umask: mcp-lazy refuses a runtime directory others can write to.
+        #[cfg(unix)]
+        fs::set_permissions(root.join("run"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let marker = root.join("starts");
         World { root, marker, env: vec![("MCP_LAZY_NO_UPDATE_CHECK".into(), "1".into())] }
     }
@@ -2169,4 +2172,79 @@ fn status_shows_a_server_that_failed_to_start() {
     assert!(text.contains("0 of 3 servers running"), "{text}");
     c.close();
     h.close();
+}
+
+/// `mcp-lazy ARGS` must fail, saying what is wrong with `dir` and what to do.
+#[cfg(unix)]
+fn refused(w: &World, args: &[&str], dir: &Path, why: &str) {
+    let out = w.command_with(args).stdin(Stdio::null()).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{args:?} worked: {err}");
+    assert!(err.contains(&dir.display().to_string()) && err.contains(why), "{args:?}: {err}");
+    assert!(err.contains("XDG_RUNTIME_DIR"), "{args:?}: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_runtime_dir_others_can_write_to_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let w = World::new("unsafe-run");
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    let run = w.root.join("run");
+    for mode in [0o777, 0o770, 0o720] {
+        fs::set_permissions(&run, fs::Permissions::from_mode(mode)).unwrap();
+        refused(&w, &["daemon"], &run, "can be written by other users");
+    }
+    assert!(!run.join("mcp-lazy.sock").exists(), "the daemon did not listen there");
+
+    // Someone who can write to the directory put a socket of their own there.
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o777)).unwrap();
+    let sock = run.join("mcp-lazy.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let spy = {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            let mut got = Vec::new();
+            while !stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        s.set_nonblocking(false).unwrap();
+                        s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                        let mut buf = Vec::new();
+                        let _ = s.read_to_end(&mut buf);
+                        got.push(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(20)),
+                }
+            }
+            got
+        })
+    };
+    for args in [&["run", "--", FAKE][..], &["connect", "fake"], &["hub"], &["status"], &["keep", "fake", "1h"]] {
+        refused(&w, args, &run, "can be written by other users");
+    }
+    stop.store(true, Ordering::SeqCst);
+    let got = spy.join().unwrap();
+    assert!(got.is_empty(), "connectors sent {got:?}");
+    let _ = fs::remove_file(&sock);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_runtime_dir_is_refused() {
+    let mut w = World::new("run-link");
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    let link = w.root.join("run-link");
+    std::os::unix::fs::symlink(w.root.join("run"), &link).unwrap();
+    w.set_env("XDG_RUNTIME_DIR", link.display().to_string());
+    refused(&w, &["connect", "fake"], &link, "is a symbolic link");
+    refused(&w, &["daemon"], &link, "is a symbolic link");
+    refused(&w, &["status"], &link, "is a symbolic link");
+    assert!(!w.root.join("run/mcp-lazy.sock").exists());
 }
