@@ -72,7 +72,7 @@ impl World {
 
     /// A raw connection to the daemon, the way `connect` makes it.
     fn raw(&self) -> Box<dyn ReadWrite> {
-        let endpoint = self.root.join("run/mcp-lazy.endpoint");
+        let endpoint = self.endpoint().expect("the daemon is not running");
         if let Ok(text) = fs::read_to_string(&endpoint) {
             let (port, token) = text.trim().split_once(' ').unwrap();
             let mut s = TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
@@ -80,9 +80,15 @@ impl World {
             return Box::new(s);
         }
         #[cfg(unix)]
-        return Box::new(std::os::unix::net::UnixStream::connect(self.root.join("run/mcp-lazy.sock")).unwrap());
+        return Box::new(std::os::unix::net::UnixStream::connect(endpoint).unwrap());
         #[cfg(not(unix))]
         panic!("no endpoint file");
+    }
+
+    /// The daemon's socket or endpoint file, named after servers.json (`mcp-lazy-HASH`).
+    fn endpoint(&self) -> Option<PathBuf> {
+        let entries = fs::read_dir(self.root.join("run")).ok()?;
+        entries.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "sock" || x == "endpoint"))
     }
 
     fn servers(&self, servers: Value) {
@@ -158,9 +164,8 @@ impl World {
 impl Drop for World {
     fn drop(&mut self) {
         // The daemon exits by itself one second after its last connection.
-        let (sock, endpoint) = (self.root.join("run/mcp-lazy.sock"), self.root.join("run/mcp-lazy.endpoint"));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while (sock.exists() || endpoint.exists()) && Instant::now() < deadline {
+        while self.endpoint().is_some() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(100));
         }
         let _ = fs::remove_dir_all(&self.root);
@@ -401,7 +406,7 @@ fn a_wrong_token_is_rejected() {
     w.servers(json!({"fake": w.fake(json!({}))}));
     let mut c = w.client("fake");
     c.init();
-    let text = fs::read_to_string(w.root.join("run/mcp-lazy.endpoint")).unwrap();
+    let text = fs::read_to_string(w.endpoint().unwrap()).unwrap();
     let port: u16 = text.split(' ').next().unwrap().parse().unwrap();
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
@@ -1911,4 +1916,82 @@ fn the_hub_runs_servers_without_cwd_where_it_was_opened() {
     assert!(same_dir(&got, &w.root), "{got}");
     h.close();
     first.close();
+}
+
+
+// ---- one daemon per servers.json ---------------------------------------------
+
+#[test]
+fn each_servers_json_has_a_daemon_of_its_own() {
+    let w = World::new("twoconfig");
+    let (a, b) = (w.root.join("a.json"), w.root.join("b.json"));
+    let one = json!({"one": w.named("one", "x", false), "same": w.named("fromA", "a", false)});
+    let two = json!({"two": w.named("two", "y", false), "same": w.named("fromB", "b", false)});
+    fs::write(&a, one.to_string()).unwrap();
+    fs::write(&b, two.to_string()).unwrap();
+    let with = |config: &Path, args: &[&str]| {
+        let mut c = w.command_with(args);
+        c.env("MCP_LAZY_CONFIG", config);
+        c
+    };
+    let mut one = w.spawn(with(&a, &["connect", "one"]));
+    one.init();
+    assert_eq!(one.tool_names(2), ["x"]);
+    // A client with another file, while the first one's daemon runs.
+    let mut two = w.spawn(with(&b, &["connect", "two"]));
+    two.init();
+    assert_eq!(two.tool_names(2), ["y"]);
+    // A name both files define gets each file's own definition.
+    let mut same_a = w.spawn(with(&a, &["connect", "same"]));
+    same_a.init();
+    assert_eq!(same_a.tool_names(2), ["a"]);
+    let mut same_b = w.spawn(with(&b, &["connect", "same"]));
+    same_b.init();
+    assert_eq!(same_b.tool_names(2), ["b"]);
+
+    // The command line reaches the daemon of its own file.
+    let status = |config: &Path| -> Value {
+        let out = with(config, &["status", "--json"]).stdin(Stdio::null()).output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let names = |v: &Value| -> Vec<String> {
+        let mut n: Vec<String> =
+            v["sessions"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect();
+        n.sort();
+        n
+    };
+    let (sa, sb) = (status(&a), status(&b));
+    assert_eq!(names(&sa), ["one", "same"], "{sa}");
+    assert_eq!(names(&sb), ["same", "two"], "{sb}");
+    assert_eq!(Path::new(sa["config"].as_str().unwrap()), a);
+    assert_eq!(Path::new(sb["config"].as_str().unwrap()), b);
+    assert_ne!(sa["pid"], sb["pid"]);
+    for c in [one, two, same_a, same_b] {
+        c.close();
+    }
+}
+
+#[test]
+fn the_default_servers_json_keeps_the_plain_socket_name() {
+    let mut w = World::new("plainsock");
+    // Where servers.json is when nothing overrides it (on Windows, %APPDATA%).
+    let config_home = w.root.join(".config");
+    fs::create_dir_all(config_home.join("mcp-lazy")).unwrap();
+    w.set_env("XDG_CONFIG_HOME", config_home.display().to_string());
+    w.set_env("APPDATA", config_home.display().to_string());
+    let config = config_home.join("mcp-lazy/servers.json");
+    fs::write(&config, json!({"fake": w.fake(json!({}))}).to_string()).unwrap();
+    let mut c = w.client("fake");
+    c.init();
+    let plain = if cfg!(windows) { "mcp-lazy.endpoint" } else { "mcp-lazy.sock" };
+    assert_eq!(w.endpoint(), Some(w.root.join("run").join(plain)));
+    // Naming that same file in MCP_LAZY_CONFIG finds the same daemon.
+    let mut cmd = w.command("fake");
+    cmd.env("MCP_LAZY_CONFIG", &config);
+    let mut d = w.spawn(cmd);
+    d.init();
+    assert_eq!(d.tool_names(2), ["echo", "sleep"]);
+    assert_eq!(w.log().matches("listening on").count(), 1, "{}", w.log());
+    c.close();
+    d.close();
 }

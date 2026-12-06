@@ -102,14 +102,18 @@ mcp-lazy status
 
 ```
 MCP client ──stdio──▶ mcp-lazy connect NAME ──local socket──▶ mcp-lazy daemon ──stdio──▶ real server
-(Claude Code,         (one per server entry,                 (one per user,            (one per session,
- Codex, opencode)      ~2.7 MB, single binary)                shared by all clients)     only while used)
+(Claude Code,         (one per server entry,                 (one per user and         (one per session,
+ Codex, opencode)      ~2.7 MB, single binary)                servers.json, shared       only while used)
+                                                              by all clients)
 ```
 
 - `mcp-lazy connect NAME` is what the client runs. It forwards stdin/stdout to
   the daemon, starting the daemon if needed. On Linux and macOS that is a Unix
   socket (`$XDG_RUNTIME_DIR/mcp-lazy.sock`); on Windows, a loopback TCP port
-  guarded by a per-user token (see [Security](#security)).
+  guarded by a per-user token (see [Security](#security)). A client that uses
+  another `servers.json` (`MCP_LAZY_CONFIG`, or `XDG_CONFIG_HOME`) gets a daemon
+  of its own, at `mcp-lazy-HASH.sock`, so it is never served from someone
+  else's file.
 - `mcp-lazy daemon` reads `servers.json`, keeps the cache, starts and stops the
   real servers, and exits 10 minutes after its last connection closes. It runs
   in your home directory; a server without `cwd` starts in the directory of the
@@ -206,6 +210,10 @@ networks; it is sent only to `api.github.com`.
 |---|---|
 | Linux, macOS | `$XDG_CONFIG_HOME/mcp-lazy/servers.json` (usually `~/.config/mcp-lazy/servers.json`) |
 | Windows | `%APPDATA%\mcp-lazy\servers.json` |
+
+or wherever `MCP_LAZY_CONFIG` says. Clients may use different files: each file
+gets its own daemon, and `status`, `keep`, `stop` and `update` act on the daemon
+of the file they would use themselves.
 
 Any stdio MCP server works: whatever you would put in your client's `command` and
 `args` goes here instead.
@@ -322,7 +330,9 @@ mcp-lazy auto-import off
 While the daemon runs, it watches those clients' files. When one changes and has
 a new stdio server (`claude mcp add ...`, an edit by hand), the server is moved to
 `servers.json` and the entry pointed at mcp-lazy within about 15 seconds. The
-setting lives in `~/.config/mcp-lazy/settings.json`.
+setting lives in `~/.config/mcp-lazy/settings.json` (next to `servers.json`: with
+another `MCP_LAZY_CONFIG`, that file's daemon reads the `settings.json` beside it
+and moves servers into that file).
 
 Things to keep in mind:
 
@@ -674,8 +684,9 @@ Everything runs as your user, and only your user can talk to the daemon:
 - **Linux, macOS:** the socket is created with mode `0600` inside
   `$XDG_RUNTIME_DIR` (or a `0700` folder in the temp dir).
 - **Windows:** the daemon listens on `127.0.0.1` on a port the system picks and
-  writes `PORT TOKEN` to `%LOCALAPPDATA%\mcp-lazy\run\mcp-lazy.endpoint`, a
-  folder only you (and administrators) can read. Every connection must send that
+  writes `PORT TOKEN` to `%LOCALAPPDATA%\mcp-lazy\run\mcp-lazy.endpoint`
+  (`mcp-lazy-HASH.endpoint` for another `servers.json`), a folder only you (and
+  administrators) can read. Every connection must send that
   random 256-bit token first, or it is dropped. Other users of the machine can
   see the port but cannot use it.
 - **Updates** trust the release key built into the binary, not the download
@@ -686,7 +697,8 @@ Everything runs as your user, and only your user can talk to the daemon:
 **Where is the log?** `~/.cache/mcp-lazy/daemon.log` (on Windows
 `%LOCALAPPDATA%\mcp-lazy\daemon.log`) has the daemon's messages
 and every server's stderr. When the daemon starts and the log is over 5 MB, it is
-moved to `daemon.log.1`.
+moved to `daemon.log.1`. The daemons of different `servers.json` files share it;
+each one's `listening on ... (servers: FILE)` line says which file it serves.
 
 **A server fails to connect.** The client shows mcp-lazy's error, with a likely
 cause and the server's last stderr lines. `mcp-lazy warmup NAME` shows the same
@@ -708,8 +720,8 @@ earlier runs servers without `cwd` in the directory it was started from,
 whichever session uses them.
 
 **The connection takes 15 seconds and then fails.** On Linux and macOS, the socket
-path (`$XDG_RUNTIME_DIR/mcp-lazy.sock`) must be shorter than 108 bytes (104 on
-macOS). Point `XDG_RUNTIME_DIR` at a shorter directory. On Windows, check that
+path (`$XDG_RUNTIME_DIR/mcp-lazy.sock`, or `mcp-lazy-HASH.sock` with another
+`servers.json`) must be shorter than 108 bytes (104 on macOS). Point `XDG_RUNTIME_DIR` at a shorter directory. On Windows, check that
 nothing blocks connections to `127.0.0.1`.
 
 **The tool list is out of date.** See the note on package runners under
@@ -735,7 +747,7 @@ On Windows: `Get-Process mcp-lazy | Stop-Process`, then optionally remove
 
 | variable | default | |
 |---|---|---|
-| `MCP_LAZY_CONFIG` | `$XDG_CONFIG_HOME/mcp-lazy/servers.json` | server definitions |
+| `MCP_LAZY_CONFIG` | `$XDG_CONFIG_HOME/mcp-lazy/servers.json` | server definitions; a file other than the default (also through `XDG_CONFIG_HOME`) gets a daemon of its own, so clients with different files never mix |
 | `MCP_LAZY_DAEMON_IDLE` | `600` | seconds the daemon stays up with no connections |
 | `MCP_LAZY_UPDATE_CHECK` | `30` | seconds between checks for updated servers, per session |
 | `MCP_LAZY_START_TIMEOUT` | `90` | seconds a real server gets to answer `initialize` before it is killed and the calls waiting for it fail |
@@ -759,6 +771,7 @@ servers, `status`, `warmup`, the lifetime tool, `keep`/`stop`, importing from
 Gemini CLI, opencode, Cursor and VS Code, and auto-import; and, for the hub, routing by prefix, each server
 starting on its own first call, prompt and resource prefixes, `--only`/`--except`,
 and servers added and removed while a session is open;
+servers starting in their session's directory, one daemon per `servers.json`,
 both transports, the daemon hand-over, and `mcp-lazy update` against a local fake
 release signed with a test key (good, forged and replayed signatures). CI runs
 `cargo fmt --check`, `cargo clippy` and the tests on Linux, macOS and Windows,
