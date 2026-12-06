@@ -14,6 +14,7 @@
 //!   last. The server's own `ping` is answered here.
 //! * `notifications/resources/updated` goes to the sessions subscribed to that
 //!   resource; other notifications (list changes, log messages) go to all.
+//!   A process started again is told the subscriptions of the one before.
 //! * The server is started with the `initialize` params of the session that
 //!   started it, announcing the client capabilities of every attached session.
 //! * It stops after `idle_timeout` without traffic from any session, or when
@@ -27,7 +28,7 @@ use crate::lifetime::{self, Action};
 use crate::log::log;
 use crate::server::{self, Server, Spec, encode};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::process::ChildStdout;
@@ -355,6 +356,7 @@ impl Shared {
                     srv.finish();
                     return;
                 }
+                self.resubscribe(&st, &mut srv);
                 for raw in std::mem::take(&mut st.queue) {
                     // A failed write shows up as the server's exit in the pump.
                     let _ = srv.write_raw(&raw);
@@ -381,6 +383,27 @@ impl Shared {
                 drop(st);
                 deliver(out);
             }
+        }
+    }
+
+    /// Subscribe a new process to every resource a session is subscribed to:
+    /// it starts with none. Its answers have ids nobody waits for and are
+    /// dropped. A resource that a queued request subscribes to is left to it.
+    fn resubscribe(&self, st: &St, srv: &mut Server) {
+        let queued: HashSet<String> = st
+            .queue
+            .iter()
+            .filter_map(|raw| serde_json::from_slice::<Value>(raw).ok())
+            .filter(|m| m["method"] == "resources/subscribe")
+            .filter_map(|m| m.pointer("/params/uri").and_then(Value::as_str).map(String::from))
+            .collect();
+        let uris: BTreeSet<&String> =
+            st.clients.values().flat_map(|c| &c.subs).filter(|u| !queued.contains(*u)).collect();
+        for uri in uris {
+            let id = self.new_id("shared-int-");
+            let m = json!({"jsonrpc": "2.0", "id": id, "method": "resources/subscribe", "params": {"uri": uri}});
+            // A failed write shows up as the server's exit in the pump.
+            let _ = srv.write_raw(&encode(&m));
         }
     }
 
@@ -666,6 +689,8 @@ impl Link {
         };
 
         // Subscriptions are shared: the server hears the first subscribe and the last unsubscribe.
+        // A process started later hears of those still held (`resubscribe`), so
+        // while others hold one, an unsubscribe is answered here even with no process.
         if method == "resources/subscribe" || method == "resources/unsubscribe" {
             let uri = msg.pointer("/params/uri").and_then(Value::as_str).unwrap_or("").to_string();
             let others = st.clients.iter().any(|(c, cl)| *c != self.cid && cl.subs.contains(&uri));
@@ -676,7 +701,7 @@ impl Link {
                     c.subs.remove(&uri);
                 }
             }
-            if others && st.live.is_some() {
+            if others && (st.live.is_some() || method == "resources/unsubscribe") {
                 let sink = Shared::sink(&st, self.cid);
                 drop(st);
                 deliver(sink.map(|s| vec![(s, json!({"jsonrpc": "2.0", "id": id, "result": {}}))]).unwrap_or_default());

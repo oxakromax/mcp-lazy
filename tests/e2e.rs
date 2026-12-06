@@ -1646,12 +1646,6 @@ fn burst(c: &mut Client, id: u64, count: u64) {
     c.notes.clear();
 }
 
-fn sessions(w: &World) -> Vec<Value> {
-    let out = w.command_with(&["status", "--json"]).stdin(Stdio::null()).output().unwrap();
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    v["sessions"].as_array().cloned().unwrap_or_default()
-}
-
 /// One session of a shared server stops reading while 8 MiB are sent to every
 /// session: far more than its connection takes. The other is served all the same.
 fn a_silent_session_holds_up_nobody(test: &str, header: &str, tool: &str) {
@@ -1716,4 +1710,108 @@ fn a_session_too_far_behind_a_shared_server_is_disconnected() {
     let _ = b.read_to_end(&mut rest);
     assert!(!String::from_utf8_lossy(&rest).contains("\"id\":3"), "its call was dropped, not answered");
     a.close();
+}
+
+
+/// What a shared fake server was asked about subscriptions, as `<method> <uri>`, by process.
+fn subscription_log(w: &World, pid: u32) -> Vec<String> {
+    let text = fs::read_to_string(w.root.join("subs")).unwrap_or_default();
+    text.lines().filter_map(|l| l.strip_prefix(&format!("{pid} resources/"))).map(String::from).collect()
+}
+
+fn shared_with_resources(test: &str) -> World {
+    let w = World::new(test);
+    let mut api = w.fake(json!({"shared": true, "args": ["--extras"]}));
+    api["env"]["FAKE_MCP_LOG"] = json!(w.root.join("subs"));
+    w.servers(json!({"api": api}));
+    w
+}
+
+fn stop_shared(w: &World, pid: u32) {
+    let out = w.command_with(&["stop", "api"]).stdin(Stdio::null()).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("stopped"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(wait_until(Duration::from_secs(8), || !alive(pid)), "the shared server should stop");
+}
+
+const UPDATED: &str = "notifications/resources/updated";
+const DOC: &str = "fake://fake/doc";
+
+#[test]
+fn subscriptions_survive_a_restart_of_a_shared_server() {
+    let w = shared_with_resources("shared-resub");
+    let mut a = w.client("api");
+    a.init();
+    let mut b = w.client("api");
+    b.init();
+    let r = a.request(2, "resources/subscribe", json!({"uri": DOC}));
+    assert_eq!(r["result"], json!({}), "{r}");
+    let first = pid_of(&a.call_text(3, "touch"));
+    assert_eq!(a.next_with(UPDATED, Duration::from_secs(5)).expect("a is subscribed")["params"]["uri"], DOC);
+    assert_eq!(subscription_log(&w, first), ["subscribe fake://fake/doc"]);
+
+    // Only a is attached so far, so it may stop the process. Another session's call starts a new one.
+    stop_shared(&w, first);
+    let second = pid_of(&b.call_text(2, "touch"));
+    assert_ne!(first, second);
+    assert_eq!(subscription_log(&w, second), ["subscribe fake://fake/doc"], "repeated to the new process");
+    assert!(a.next_with(UPDATED, Duration::from_secs(5)).is_some(), "a is still subscribed after the restart");
+    assert!(b.next_with(UPDATED, Duration::from_millis(300)).is_none(), "b never subscribed");
+    assert!(a.notes.iter().all(|n| n.get("id").is_none()), "no answer to a request a did not make: {:?}", a.notes);
+
+    // A second subscriber after the restart: the process is not asked again, and both hear of changes.
+    let r = b.request(3, "resources/subscribe", json!({"uri": DOC}));
+    assert_eq!(r["result"], json!({}), "{r}");
+    b.call_text(4, "touch");
+    assert!(a.next_with(UPDATED, Duration::from_secs(5)).is_some());
+    assert!(b.next_with(UPDATED, Duration::from_secs(5)).is_some());
+    assert_eq!(subscription_log(&w, second).len(), 1);
+
+    // The server hears only the last unsubscribe.
+    let r = a.request(4, "resources/unsubscribe", json!({"uri": DOC}));
+    assert_eq!(r["result"], json!({}), "{r}");
+    a.call_text(5, "touch");
+    assert!(b.next_with(UPDATED, Duration::from_secs(5)).is_some(), "b is still subscribed");
+    assert!(a.next_with(UPDATED, Duration::from_millis(300)).is_none());
+    assert_eq!(subscription_log(&w, second).len(), 1);
+    let r = b.request(5, "resources/unsubscribe", json!({"uri": DOC}));
+    assert_eq!(r["result"], json!({}), "{r}");
+    assert_eq!(subscription_log(&w, second), ["subscribe fake://fake/doc", "unsubscribe fake://fake/doc"]);
+    assert_eq!(w.starts(), 3, "the probe and two shared servers");
+    a.close();
+    b.close();
+}
+
+#[test]
+fn a_subscribe_that_restarts_a_shared_server_is_sent_once() {
+    let w = shared_with_resources("shared-resub-once");
+    let mut a = w.client("api");
+    a.init();
+    let mut b = w.client("api");
+    b.init();
+    a.request(2, "resources/subscribe", json!({"uri": DOC}));
+    let first = pid_of(&a.call_text(3, "echo"));
+    stop_shared(&w, first);
+
+    // b's own subscribe starts the new process: that request is all the process needs to hear.
+    let r = b.request(2, "resources/subscribe", json!({"uri": DOC}));
+    assert_eq!(r["result"], json!({}), "{r}");
+    let second = pid_of(&b.call_text(3, "touch"));
+    assert_ne!(first, second);
+    assert_eq!(subscription_log(&w, second), ["subscribe fake://fake/doc"]);
+    assert!(a.next_with(UPDATED, Duration::from_secs(5)).is_some(), "a is still subscribed after the restart");
+    assert!(b.next_with(UPDATED, Duration::from_secs(5)).is_some());
+
+    // While others stay subscribed, an unsubscribe is not for the server, running or not.
+    let r = a.request(4, "tools/call", json!({"name": "exit", "arguments": {}}));
+    assert!(r.get("error").is_some(), "{r}");
+    assert!(wait_until(Duration::from_secs(8), || !alive(second)));
+    let r = a.request(5, "resources/unsubscribe", json!({"uri": DOC}));
+    assert_eq!(r["result"], json!({}), "{r}");
+    assert_eq!(w.starts(), 3, "it did not start a process");
+    let third = pid_of(&a.call_text(6, "touch"));
+    assert_eq!(subscription_log(&w, third), ["subscribe fake://fake/doc"]);
+    assert!(b.next_with(UPDATED, Duration::from_secs(5)).is_some(), "b is still subscribed");
+    assert!(a.next_with(UPDATED, Duration::from_millis(300)).is_none());
+    a.close();
+    b.close();
 }

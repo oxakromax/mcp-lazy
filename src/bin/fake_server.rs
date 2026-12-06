@@ -8,7 +8,11 @@
 //! `ask` sends the client the request `method` (default `sampling/createMessage`)
 //! and answers with what came back; `progress` sends a progress notification
 //! for the call's progress token first; `burst` sends `count` notifications of
-//! `bytes` each first: progress for the call's token, else log messages.
+//! `bytes` each first: progress for the call's token, else log messages;
+//! `touch` sends `notifications/resources/updated` for every subscribed resource first;
+//! `exit` ends the process without answering.
+//! `resources/subscribe` and `resources/unsubscribe` are appended to the file
+//! named by FAKE_MCP_LOG as `<pid> <method> <uri>`.
 //! `--extras` adds a `greet` prompt, the resource `fake://N/doc` and the
 //! template `fake://N/item/{id}`. `--crash MSG` writes MSG to stderr and exits.
 //! `--child FILE` starts a child process that only sleeps (like the `node` that
@@ -18,7 +22,7 @@
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::process::{Command, Stdio};
-use std::{env, fs, thread, time::Duration};
+use std::{collections::BTreeSet, env, fs, thread, time::Duration};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -58,6 +62,7 @@ fn main() {
     let mut out = io::stdout().lock();
     let mut lines = stdin.lock().lines();
     let mut asked = 0;
+    let mut subscribed: BTreeSet<String> = BTreeSet::new();
     while let Some(line) = lines.next() {
         let Ok(line) = line else { break };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -91,6 +96,19 @@ fn main() {
             "resources/read" => {
                 let uri = msg.pointer("/params/uri").and_then(Value::as_str).unwrap_or("");
                 json!({"contents": [{"uri": uri, "text": format!("read {uri}")}]})
+            }
+            method @ ("resources/subscribe" | "resources/unsubscribe") => {
+                let uri = msg.pointer("/params/uri").and_then(Value::as_str).unwrap_or("").to_string();
+                if let Some(log) = env::var_os("FAKE_MCP_LOG") {
+                    let mut f = fs::OpenOptions::new().create(true).append(true).open(log).expect("log");
+                    writeln!(f, "{} {method} {uri}", std::process::id()).expect("log");
+                }
+                if method == "resources/subscribe" {
+                    subscribed.insert(uri);
+                } else {
+                    subscribed.remove(&uri);
+                }
+                json!({})
             }
             "tools/list" => json!({"tools": tools.iter().map(|t| json!({
                 "name": t, "description": "test tool", "inputSchema": {"type": "object"}
@@ -140,6 +158,16 @@ fn main() {
                             None => json!({"jsonrpc": "2.0", "method": "notifications/message",
                                 "params": {"level": "info", "data": {"n": n, "fill": fill}}}),
                         };
+                        writeln!(out, "{note}").ok();
+                    }
+                }
+                if name == "exit" {
+                    std::process::exit(0);
+                }
+                if name == "touch" {
+                    for uri in &subscribed {
+                        let note = json!({"jsonrpc": "2.0", "method": "notifications/resources/updated",
+                            "params": {"uri": uri}});
                         writeln!(out, "{note}").ok();
                     }
                 }

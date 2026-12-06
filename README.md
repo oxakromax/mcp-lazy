@@ -611,7 +611,9 @@ With five sessions open, that is one process instead of five.
   better left unshared.
 - **Notifications:** `notifications/resources/updated` goes to the sessions
   subscribed to that resource (the server hears the first `subscribe` and the
-  last `unsubscribe`); list changes and log messages go to every session.
+  last `unsubscribe`, and a process started again after a stop is subscribed
+  to what the sessions still hold); list changes and log messages go to every
+  session.
 - **Lifetime:** the process starts on the first call of any session and stops
   after `idle_timeout` without calls from any of them, or right away when the
   last session using it closes. `mcp_lazy_lifetime stop` and `mcp-lazy stop` are
