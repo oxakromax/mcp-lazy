@@ -4,7 +4,10 @@
 //! appends a line to the file named by FAKE_MCP_MARKER, so tests can count how
 //! often it really started.
 //! Tools: any listed name answers `pid=<pid> server=<N> tool=<name>`; `sleep`
-//! waits `ms` first; `link` also returns a resource link to `fake://N/doc`.
+//! waits `ms` first; `link` also returns a resource link to `fake://N/doc`;
+//! `ask` sends the client the request `method` (default `sampling/createMessage`)
+//! and answers with what came back; `progress` sends a progress notification
+//! for the call's progress token first.
 //! `--extras` adds a `greet` prompt, the resource `fake://N/doc` and the
 //! template `fake://N/item/{id}`. `--crash MSG` writes MSG to stderr and exits.
 //! `--child FILE` starts a child process that only sleeps (like the `node` that
@@ -52,7 +55,9 @@ fn main() {
     let ignore_eof = args.iter().any(|a| a == "--ignore-eof");
     let stdin = io::stdin();
     let mut out = io::stdout().lock();
-    for line in stdin.lock().lines() {
+    let mut lines = stdin.lock().lines();
+    let mut asked = 0;
+    while let Some(line) = lines.next() {
         let Ok(line) = line else { break };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
         let Some(id) = msg.get("id").cloned() else { continue };
@@ -85,6 +90,39 @@ fn main() {
             })).collect::<Vec<_>>()}),
             "tools/call" => {
                 let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
+                if name == "ask" {
+                    asked += 1;
+                    let ask_id = format!("srv-{asked}");
+                    let method = msg
+                        .pointer("/params/arguments/method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("sampling/createMessage");
+                    writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": ask_id, "method": method, "params": {}})).ok();
+                    out.flush().ok();
+                    let mut answer = Value::Null;
+                    for l in lines.by_ref() {
+                        let Ok(l) = l else { break };
+                        let Ok(m) = serde_json::from_str::<Value>(&l) else { continue };
+                        if m["id"] == json!(ask_id) && m.get("method").is_none() {
+                            answer = m;
+                            break;
+                        }
+                    }
+                    let text = format!("pid={} answer={}", std::process::id(), answer);
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}]}})
+                    )
+                    .ok();
+                    out.flush().ok();
+                    continue;
+                }
+                if let (true, Some(token)) = (name == "progress", msg.pointer("/params/_meta/progressToken")) {
+                    let note = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                        "params": {"progressToken": token, "progress": 1, "total": 2}});
+                    writeln!(out, "{note}").ok();
+                }
                 if name == "sleep" {
                     let ms = msg.pointer("/params/arguments/ms").and_then(Value::as_u64).unwrap_or(0);
                     thread::sleep(Duration::from_millis(ms));

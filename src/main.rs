@@ -12,6 +12,7 @@ mod paths;
 mod proc;
 mod server;
 mod sha256;
+mod shared;
 mod transport;
 mod update;
 
@@ -49,7 +50,8 @@ USAGE:
 Servers are defined in servers.json: $XDG_CONFIG_HOME/mcp-lazy/ (Linux, macOS;
 usually ~/.config/mcp-lazy/) or %APPDATA%\\mcp-lazy\\ (Windows):
   { \"name\": { \"command\": \"...\", \"args\": [], \"env\": {}, \"cwd\": null,
-               \"key_files\": [], \"idle_timeout\": 1800, \"lifetime_tool\": true } }
+               \"key_files\": [], \"idle_timeout\": 1800, \"lifetime_tool\": true,
+               \"shared\": false } }
 Strings may use ${VAR} (environment) and {file:PATH} (a file's contents).
 ";
 
