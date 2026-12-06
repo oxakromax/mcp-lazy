@@ -2466,3 +2466,57 @@ fn run_passes_the_command_arguments_literally() {
     assert!(!text.contains("/somewhere/else") && !text.contains("contents"), "{text}");
     c.close();
 }
+
+// ---------------------------------------------------------------------------
+// import: private files, symlinked client configs, opencode's {env:VAR}
+
+#[cfg(unix)]
+fn mode_of(p: &Path) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&fs::metadata(p).unwrap().permissions()) & 0o777
+}
+
+#[cfg(unix)]
+fn chmod(p: &Path, mode: u32) {
+    fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn import_creates_private_files_and_keeps_the_clients_mode() {
+    let w = World::new("import-modes");
+    let dir = w.root.join("config/mcp-lazy");
+    fs::remove_dir(&dir).unwrap();
+    let claude = w.root.join(".claude.json");
+    let doc = |name: &str| json!({"mcpServers": {name: {"type": "stdio", "command": FAKE, "args": [], "env": {"API_TOKEN": "secret"}}}});
+    fs::write(&claude, doc("one").to_string()).unwrap();
+    chmod(&claude, 0o600);
+    let out = w.command_with(&["import", "claude", "--write"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let servers = dir.join("servers.json");
+    assert_eq!(read(&servers)["one"]["env"]["API_TOKEN"], "secret");
+    assert_eq!(mode_of(&servers), 0o600, "servers.json holds tokens");
+    assert_eq!(mode_of(&dir), 0o700);
+    assert_eq!(mode_of(&claude), 0o600, "the client's file keeps its mode");
+    let backup = fs::read_dir(&w.root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().contains(".bak-mcp-lazy-"))
+        .expect("backup");
+    assert_eq!(mode_of(&backup), 0o600);
+
+    // A looser servers.json is tightened when it is rewritten, and a client file keeps a looser mode.
+    chmod(&servers, 0o644);
+    fs::write(&claude, doc("two").to_string()).unwrap();
+    chmod(&claude, 0o640);
+    let out = w.command_with(&["import", "claude", "--write"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(read(&servers).get("two").is_some());
+    assert_eq!(mode_of(&servers), 0o600);
+    assert_eq!(mode_of(&claude), 0o640);
+
+    // settings.json (auto-import) is private too.
+    let out = w.command_with(&["auto-import", "off"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(mode_of(&dir.join("settings.json")), 0o600);
+    assert!(fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp")));
+}

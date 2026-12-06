@@ -18,7 +18,9 @@ use crate::paths::Paths;
 use serde_json::{Map, Value, json};
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Client {
@@ -331,19 +333,94 @@ fn read_json(path: &Path) -> Result<Value, String> {
     })
 }
 
+/// mcp-lazy's own file (servers.json, settings.json, a backup): always 0600 on Unix,
+/// in a 0700 directory when mcp-lazy has to create it.
 pub fn write_json(path: &Path, v: &Value) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
+    write_atomic(path, json_text(v)?.as_bytes(), true)
+}
+
+/// A client's config: it keeps the permissions it had (~/.claude.json is 0600).
+fn write_client_json(path: &Path, v: &Value) -> Result<(), String> {
+    write_atomic(path, json_text(v)?.as_bytes(), false)
+}
+
+fn json_text(v: &Value) -> Result<String, String> {
     let mut text = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
     text.push('\n');
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    if let Ok(m) = fs::metadata(path) {
-        // Keep the original's permissions (~/.claude.json is 0600).
-        let _ = fs::set_permissions(&tmp, m.permissions());
+    Ok(text)
+}
+
+/// Copy a file as one of mcp-lazy's own (0600), whatever mode the original has.
+fn backup_file(from: &Path, to: &Path) -> Result<(), String> {
+    let bytes = fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    write_atomic(to, &bytes, true)
+}
+
+/// Create a missing directory 0700 (its own parents get the default mode).
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() || dir.exists() {
+        return Ok(());
     }
-    fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    match b.create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(format!("{}: {e}", dir.display())),
+        _ => Ok(()),
+    }
+}
+
+/// The temporary file next to `path`, created 0600 from the start so that no
+/// secret is ever readable by others, even for a moment.
+fn create_temp(path: &Path) -> Result<(fs::File, PathBuf), String> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let mut attempts = 0;
+    loop {
+        let tmp = path.with_extension(format!("tmp{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut open = fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        match open.open(&tmp) {
+            Ok(f) => return Ok((f, tmp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 3 => attempts += 1,
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        }
+    }
+}
+
+/// Write a temporary file and rename it over `path`, so readers never see half a file.
+/// `private` files end up 0600; the others keep the permissions of the file they replace.
+fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        if private {
+            create_private_dir(dir)?;
+        } else {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+    }
+    let (mut file, tmp) = create_temp(path)?;
+    let done = (|| {
+        file.write_all(bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        if !private && let Ok(m) = fs::metadata(path) {
+            let _ = file.set_permissions(m.permissions());
+        }
+        // The creation mode is cut by the umask; a private file is exactly 0600.
+        #[cfg(unix)]
+        if private {
+            file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        }
+        drop(file);
+        fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    })();
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// When a file last changed, and its size: enough to notice that someone rewrote it.
@@ -469,12 +546,12 @@ fn import_once(client: Client, opts: &Options, path: &Path) -> Result<Option<Rep
     } else {
         path.with_extension(format!("json.bak-mcp-lazy-{}", now_utc().replace([' ', ':'], "-")))
     };
-    fs::copy(path, &backup).map_err(|e| format!("backup {}: {e}", backup.display()))?;
+    backup_file(path, &backup).map_err(|e| format!("backup {}: {e}", backup.display()))?;
     write_json(&paths.config, &servers)?;
     if stamp(path) != Some(before) {
         return Ok(None);
     }
-    write_json(path, &doc)?;
+    write_client_json(path, &doc)?;
     say(format!(
         "\nMoved {} to {}.\nBackup of the old file: {}\nRestart your {} sessions to use them.",
         servers_word(moved.len()),
