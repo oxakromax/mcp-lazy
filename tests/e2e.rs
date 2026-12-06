@@ -2669,3 +2669,37 @@ fn import_from_opencode_translates_env_references() {
     assert!(argv.contains(r#""--token","tok-123","--lit","${NOT_A_VAR}""#), "{argv}");
     c.close();
 }
+
+#[test]
+fn import_options_without_a_value_are_usage_errors() {
+    let w = World::new("import-noval");
+    w.servers(json!({}));
+    let claude = w.root.join("claude.json");
+    let doc = json!({"mcpServers": {"a": {"type": "stdio", "command": FAKE, "args": ["--tools", "a"], "env": {}}}});
+    fs::write(&claude, doc.to_string()).unwrap();
+    let file = claude.to_str().unwrap();
+    let before = fs::read_to_string(&claude).unwrap();
+    let cases: [(&[&str], &str); 4] = [
+        (&["import", "claude", "--only"], "--only needs a value"),
+        (&["import", "claude", "--only", "--write", "--file", file], "--only needs a value"),
+        (&["import", "claude", "--write", "--file"], "--file needs a value"),
+        (&["import", "claude", "--write", "--except", "--file", file], "--except needs a value"),
+    ];
+    for (args, message) in cases {
+        let out = w.command_with(args).stdin(Stdio::null()).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} should fail: {err}");
+        assert!(err.contains(message) && err.contains("usage: mcp-lazy import"), "{args:?}: {err}");
+        assert_eq!(fs::read_to_string(&claude).unwrap(), before, "{args:?} changed the config");
+    }
+    let backups = fs::read_dir(&w.root)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".bak"))
+        .count();
+    assert_eq!(backups, 0, "a backup was written");
+
+    let out = w.command_with(&["auto-import", "claude", "--except"]).stdin(Stdio::null()).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("--except needs a value"), "{err}");
+    assert!(!w.root.join("config/mcp-lazy/settings.json").exists(), "auto-import wrote its settings");
+}

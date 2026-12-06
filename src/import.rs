@@ -11,6 +11,7 @@
 //! quietly, keeping one rolling backup, and only writing the client's file if
 //! nobody changed it while mcp-lazy was working on it.
 
+use crate::args::need_value;
 use crate::cache::valid_name;
 use crate::hub::Selection;
 use crate::log::now_utc;
@@ -624,8 +625,8 @@ fn servers_word(n: usize) -> String {
     if n == 1 { "1 server".into() } else { format!("{n} servers") }
 }
 
-fn list(arg: Option<&String>) -> Option<Vec<String>> {
-    arg.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+fn list(arg: &str) -> Vec<String> {
+    arg.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -637,9 +638,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--write" => opts.write = true,
-            "--only" => opts.only = list(it.next()),
-            "--except" => opts.except = list(it.next()).unwrap_or_default(),
-            "--file" => opts.file = it.next().map(PathBuf::from),
+            "--only" => opts.only = Some(list(&need_value("--only", it.next(), usage)?)),
+            "--except" => opts.except = list(&need_value("--except", it.next(), usage)?),
+            "--file" => opts.file = Some(PathBuf::from(need_value("--file", it.next(), usage)?)),
             other => return Err(format!("unknown option {other}; {usage}")),
         }
     }
@@ -666,6 +667,8 @@ pub fn load_settings(paths: &Paths) -> Settings {
         except: names("auto_import_except"),
     }
 }
+
+const AUTO_USAGE: &str = "usage: mcp-lazy auto-import off | CLIENT... [--except a,b]";
 
 /// `mcp-lazy auto-import [off | CLIENT... [--except a,b]]`: show, set or clear,
 /// and import right away for the clients turned on.
@@ -700,7 +703,7 @@ pub fn auto_import_cmd(args: &[String]) -> Result<(), String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--except" {
-            except = list(it.next());
+            except = Some(list(&need_value("--except", it.next(), AUTO_USAGE)?));
             continue;
         }
         let c = Client::parse(a).ok_or_else(|| format!("unknown client {a:?}: use {CLIENT_NAMES}"))?;
@@ -862,5 +865,16 @@ mod tests {
             "h2": {"command": exe, "args": ["hub", "--only", "b"]}
         });
         assert!(wants(Client::Claude, two.clone(), "b") && !wants(Client::Claude, two, "s"));
+    }
+
+    #[test]
+    fn options_without_a_value_are_usage_errors() {
+        let run_with = |args: &[&str]| run(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).err().unwrap();
+        assert!(run_with(&["claude", "--only"]).starts_with("--only needs a value; usage: mcp-lazy import"));
+        assert!(run_with(&["claude", "--only", "--write"]).starts_with("--only needs a value"));
+        assert!(run_with(&["claude", "--only", ""]).starts_with("--only needs a value"));
+        assert!(run_with(&["claude", "--except", "--file", "x"]).starts_with("--except needs a value"));
+        assert!(run_with(&["claude", "--file"]).starts_with("--file needs a value"));
+        assert!(run_with(&["claude", "--write", "--file", "--only", "a"]).starts_with("--file needs a value"));
     }
 }

@@ -1,5 +1,6 @@
 //! mcp-lazy: start stdio MCP servers only when a tool is actually called.
 
+mod args;
 mod cache;
 mod cli;
 mod connect;

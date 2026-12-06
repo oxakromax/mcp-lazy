@@ -394,7 +394,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--check" => check = true,
             "--force" => force = true,
             "--version" => {
-                let t = it.next().ok_or("--version needs a tag, like v0.2.0")?;
+                let t = it
+                    .next()
+                    .filter(|t| !t.is_empty() && !t.starts_with("--"))
+                    .ok_or("--version needs a tag, like v0.2.0")?;
                 tag = Some(if t.starts_with('v') { t.clone() } else { format!("v{t}") });
             }
             "-h" | "--help" => {
@@ -565,5 +568,15 @@ mod tests {
         assert_eq!(pick_asset(&candidates, &both), Some((arm, b)));
         assert_eq!(pick_asset(&candidates, &old), Some((x64, a.clone())));
         assert_eq!(pick_asset(&candidates, &format!("{a}  mcp-lazy-linux-x86_64\n")), None);
+    }
+
+    #[test]
+    fn version_needs_a_tag() {
+        // Fails while parsing, before any network or file access.
+        for args in [&["--version"][..], &["--version", "--check"]] {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let err = run(&args).err().unwrap();
+            assert!(err.starts_with("--version needs a tag"), "{err}");
+        }
     }
 }

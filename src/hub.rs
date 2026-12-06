@@ -17,6 +17,7 @@
 //!   removed or updated server is announced with `notifications/*/list_changed`.
 //!   A removed server that is in the middle of a call finishes it first.
 
+use crate::args::need_value;
 use crate::cache::{LIST_METHODS, valid_name};
 use crate::connect;
 use crate::daemon::{Control, Daemon, id_key, load_all, lock};
@@ -115,11 +116,12 @@ impl Selection {
                 Some((f, v)) => (f, Some(v.to_string())),
                 None => (a.as_str(), None),
             };
-            let mut value = || inline.clone().or_else(|| it.next().cloned()).ok_or(format!("{flag} needs a value"));
+            let usage = "usage: mcp-lazy hub [--only a,b] [--except a,b]";
+            let mut value = || need_value(flag, inline.as_ref().or_else(|| it.next()), usage);
             match flag {
                 "--only" => sel.only = Some(split_list(&value()?)),
                 "--except" => sel.except = split_list(&value()?),
-                _ => return Err(format!("unknown argument {a:?}; usage: mcp-lazy hub [--only a,b] [--except a,b]")),
+                _ => return Err(format!("unknown argument {a:?}; {usage}")),
             }
         }
         Ok(sel)
@@ -1200,5 +1202,17 @@ mod tests {
         let all = Selection::from_header(" {\"only\":null,\"except\":[]}\n").unwrap();
         assert!(all.wants("anything"));
         assert_eq!(Selection::from_header("").unwrap(), Selection::default());
+    }
+
+    #[test]
+    fn selection_options_need_a_value() {
+        let from = |args: &[&str]| Selection::from_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(from(&["--only"]).err().unwrap().starts_with("--only needs a value"));
+        assert!(from(&["--only", "--except", "x"]).err().unwrap().starts_with("--only needs a value"));
+        assert!(from(&["--only="]).err().unwrap().starts_with("--only needs a value"));
+        assert!(from(&["--except", "--only=a"]).err().unwrap().starts_with("--except needs a value"));
+        assert!(from(&["--except", ""]).err().unwrap().starts_with("--except needs a value"));
+        assert!(from(&["--only", "a", "--except", "b"]).is_ok());
+        assert!(from(&["--only=a", "--except=b"]).is_ok());
     }
 }

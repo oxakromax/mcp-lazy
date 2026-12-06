@@ -307,7 +307,8 @@ JSON paths.
 servers under `mcpServers` with `command`, `args` and `env` (Claude Desktop's
 `claude_desktop_config.json`, Cline's `cline_mcp_settings.json`, Kiro's
 `~/.kiro/settings/mcp.json`, ...) can be imported with `import cursor --file PATH`.
-`--only a,b` and `--except a,b` pick servers. Remote (http/sse) and disabled
+`--only a,b` and `--except a,b` pick servers (a missing or empty value, or one that
+starts with `--`, is a usage error). Remote (http/sse) and disabled
 servers are left alone, and so are the client's own per-server settings (Gemini's
 `trust` and `timeout`, opencode's `enabled`, `disabledTools`, `autoApprove`, ...).
 Gemini's `$VAR`, the editors' `${env:VAR}` and opencode's `{env:VAR}` become `${VAR}`
