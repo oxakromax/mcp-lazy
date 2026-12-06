@@ -31,6 +31,9 @@ pub struct Spec {
     pub lifetime_tool: bool,
     /// One process for every session that uses it (see `shared.rs`).
     pub shared: bool,
+    /// Where to start when `cwd` is not set: the directory of the `connect` or
+    /// `hub` that uses it, as the client would have. Not part of the cache key.
+    pub session_cwd: Option<String>,
 }
 
 pub const DEFAULT_IDLE_SECS: u64 = 1800;
@@ -184,7 +187,15 @@ impl Spec {
             base_env: None,
             lifetime_tool,
             shared,
+            session_cwd: None,
         })
+    }
+
+    /// This entry as used by a session started in `dir`. A shared server cannot
+    /// follow one session: without `cwd` it starts in the daemon's directory (home).
+    pub fn for_session(mut self, dir: Option<&str>) -> Spec {
+        self.session_cwd = if self.shared { None } else { dir.map(String::from) };
+        self
     }
 }
 
@@ -218,7 +229,7 @@ pub fn spawn(name: &str, spec: &Spec) -> io::Result<(Server, BufReader<ChildStdo
     cmd.args(&spec.args).envs(&spec.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Its own process group: a signal meant for the daemon does not reach it.
     proc::own_process_group(&mut cmd);
-    if let Some(dir) = &spec.cwd {
+    if let Some(dir) = spec.cwd.as_ref().or(spec.session_cwd.as_ref()) {
         cmd.current_dir(dir);
     }
     let mut child = cmd.spawn()?;

@@ -143,6 +143,14 @@ fn main() {
                     out.flush().ok();
                     continue;
                 }
+                // `cwd` answers with the directory the server runs in.
+                if name == "cwd" {
+                    let dir = env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+                    let content = json!([{"type": "text", "text": dir}]);
+                    writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": id, "result": {"content": content}})).ok();
+                    out.flush().ok();
+                    continue;
+                }
                 if let (true, Some(token)) = (name == "progress", msg.pointer("/params/_meta/progressToken")) {
                     let note = json!({"jsonrpc": "2.0", "method": "notifications/progress",
                         "params": {"progressToken": token, "progress": 1, "total": 2}});

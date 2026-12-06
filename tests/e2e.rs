@@ -1815,3 +1815,100 @@ fn a_subscribe_that_restarts_a_shared_server_is_sent_once() {
     a.close();
     b.close();
 }
+
+// ---- working directory -------------------------------------------------------
+
+/// Whether a directory a server reported is `want` (symlinks and Windows prefixes aside).
+fn same_dir(reported: &str, want: &Path) -> bool {
+    match (fs::canonicalize(reported), fs::canonicalize(want)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Servers with a `cwd` tool: `here` (no `cwd`), `fixed` (its own `cwd`) and
+/// `everyone` (shared, no `cwd`). Returns two project directories and `fixed`'s.
+fn cwd_world(test: &str) -> (World, PathBuf, PathBuf, PathBuf) {
+    let w = World::new(test);
+    let (a, b, fixed) = (w.root.join("projA"), w.root.join("projB"), w.root.join("fixed"));
+    for d in [&a, &b, &fixed] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let mut pinned = w.named("fixed", "cwd", false);
+    pinned["cwd"] = json!(fixed);
+    let mut shared = w.named("everyone", "cwd", false);
+    shared["shared"] = json!(true);
+    w.servers(json!({"here": w.named("here", "cwd", false), "fixed": pinned, "everyone": shared}));
+    (w, a, b, fixed)
+}
+
+/// `mcp-lazy ARGS` started in `dir`, like a client opened in that project.
+fn spawn_in(w: &World, dir: &Path, args: &[&str]) -> Client {
+    let mut cmd = w.command_with(args);
+    cmd.current_dir(dir);
+    w.spawn(cmd)
+}
+
+#[test]
+fn a_server_without_cwd_runs_where_its_session_was_opened() {
+    let (w, a, b, fixed) = cwd_world("cwd");
+    // The first session, from projA, starts the daemon.
+    let mut first = spawn_in(&w, &a, &["connect", "here"]);
+    first.init();
+    let got = first.call_text(2, "cwd");
+    assert!(same_dir(&got, &a), "{got}");
+    // One opened later from projB gets its server in projB, not where the daemon started.
+    let mut second = spawn_in(&w, &b, &["connect", "here"]);
+    second.init();
+    let got = second.call_text(2, "cwd");
+    assert!(same_dir(&got, &b), "{got}");
+    assert_eq!(w.starts_of("here"), 3, "one probe for both directories, then a server each");
+
+    // An explicit `cwd` wins; a shared server runs in the home directory.
+    let mut pinned = spawn_in(&w, &b, &["connect", "fixed"]);
+    pinned.init();
+    let got = pinned.call_text(2, "cwd");
+    assert!(same_dir(&got, &fixed), "{got}");
+    let mut shared = spawn_in(&w, &b, &["connect", "everyone"]);
+    shared.init();
+    let got = shared.call_text(2, "cwd");
+    assert!(same_dir(&got, &w.root), "{got}");
+
+    // A connector that sends only the name (an older one) is still served, in
+    // the daemon's own directory: home, not projA where it was started.
+    let mut old = w.raw();
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": init_params()});
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "cwd", "arguments": {}}});
+    write!(old, "here\n{init}\n{call}\n").unwrap();
+    let answer = BufReader::new(old)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+        .find(|m| m["id"] == 2)
+        .expect("an answer");
+    let got = answer["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(same_dir(got, &w.root), "{answer}");
+    assert_eq!(w.log().matches("listening on").count(), 1, "one daemon served them all\n{}", w.log());
+    for c in [first, second, pinned, shared] {
+        c.close();
+    }
+}
+
+#[test]
+fn the_hub_runs_servers_without_cwd_where_it_was_opened() {
+    let (w, a, b, fixed) = cwd_world("hubcwd");
+    // Another session starts the daemon from projA and probes `here`.
+    let mut first = spawn_in(&w, &a, &["connect", "here"]);
+    first.init();
+    let mut h = spawn_in(&w, &b, &["hub"]);
+    h.init();
+    let got = h.call_text(2, "here__cwd");
+    assert!(same_dir(&got, &b), "{got}");
+    assert_eq!(w.starts_of("here"), 2, "the probe made for projA served the hub too");
+    let got = h.call_text(3, "fixed__cwd");
+    assert!(same_dir(&got, &fixed), "{got}");
+    let got = h.call_text(4, "everyone__cwd");
+    assert!(same_dir(&got, &w.root), "{got}");
+    h.close();
+    first.close();
+}

@@ -111,7 +111,9 @@ MCP client ──stdio──▶ mcp-lazy connect NAME ──local socket──�
   socket (`$XDG_RUNTIME_DIR/mcp-lazy.sock`); on Windows, a loopback TCP port
   guarded by a per-user token (see [Security](#security)).
 - `mcp-lazy daemon` reads `servers.json`, keeps the cache, starts and stops the
-  real servers, and exits 10 minutes after its last connection closes.
+  real servers, and exits 10 minutes after its last connection closes. It runs
+  in your home directory; a server without `cwd` starts in the directory of the
+  session that uses it.
 - Each client session gets its own real server process, so open documents and
   other state are never shared between sessions, unless you mark a server
   [`shared`](#shared-servers).
@@ -121,8 +123,9 @@ MCP client ──stdio──▶ mcp-lazy connect NAME ──local socket──�
 ### The cache
 
 `~/.cache/mcp-lazy/NAME-HASH.json` holds the server's `initialize` result and its
-list answers. The hash covers the command, arguments, environment, working
-directory, the protocol version the client asked for, and the modification time
+list answers. The hash covers the command, arguments, environment, `cwd` (not
+the session's own directory: sessions from any project share one entry), the
+protocol version the client asked for, and the modification time
 and size of the executable and of every `key_files` entry. When any of these
 changes, the server is probed once (started, asked for its lists, stopped). An
 open session whose server is not running sees the change within 30 seconds.
@@ -231,7 +234,8 @@ Any stdio MCP server works: whatever you would put in your client's `command` an
 
 | field | meaning |
 |---|---|
-| `command`, `args`, `env`, `cwd` | how to start the real server |
+| `command`, `args`, `env` | how to start the real server |
+| `cwd` | the directory it starts in. Without it, a server starts where the client session that uses it was opened (the directory the client ran `mcp-lazy connect` or `hub` in), as the client itself would have started it; a [`shared`](#shared-servers) server, which serves sessions from anywhere, starts in your home directory |
 | `key_files` | extra files whose change means "the server was updated", for when the command itself does not change (a wrapper script, a launcher, an install record) |
 | `idle_timeout` | seconds without traffic before the real server is stopped; default `1800`; `0` keeps it until the session ends |
 | `lifetime_tool` | adds the [`mcp_lazy_lifetime`](#server-lifetime) tool, so the agent can keep this server up longer or stop it when done; default `true`, `false` leaves it out |
@@ -467,6 +471,8 @@ server, the way the client would have started it, so servers that read
 keep working. The cache entry depends on the command, its arguments and the
 working directory, not on the environment. Updates are noticed as for `connect`,
 but there is no `servers.json` entry to change: edit the client's config instead.
+(`connect` and `hub` pass the working directory too, for entries without `cwd`,
+but not the environment, and their cache entry does not depend on it.)
 
 **`status`** looks like this:
 
@@ -618,6 +624,9 @@ With five sessions open, that is one process instead of five.
   after `idle_timeout` without calls from any of them, or right away when the
   last session using it closes. `mcp_lazy_lifetime stop` and `mcp-lazy stop` are
   refused while other sessions use it; `extend` keeps it up for all.
+- **Working directory:** a shared server cannot follow one session's project,
+  so without `cwd` it starts in your home directory. Set `cwd` if it reads or
+  writes files relative to where it runs.
 - **One process at a time per server**: a stdio server usually handles one
   request after another, so a slow call from one session makes the others wait.
 - **A session that stops reading** (a suspended or hung client) does not hold
@@ -694,7 +703,9 @@ pkill -f 'mcp-lazy daemon'                                   # Linux, macOS
 Get-Process mcp-lazy | Stop-Process                          # Windows (PowerShell)
 ```
 
-An old daemon does not know `hub` and closes such connections.
+An old daemon does not know `hub` and closes such connections. One from 0.5.0 or
+earlier runs servers without `cwd` in the directory it was started from,
+whichever session uses them.
 
 **The connection takes 15 seconds and then fails.** On Linux and macOS, the socket
 path (`$XDG_RUNTIME_DIR/mcp-lazy.sock`) must be shorter than 108 bytes (104 on

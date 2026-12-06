@@ -26,6 +26,11 @@ fn var(name: &str) -> Option<PathBuf> {
     env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// `p` relative to the current directory, if it is not absolute already.
+fn absolute(p: PathBuf) -> PathBuf {
+    std::path::absolute(&p).unwrap_or(p)
+}
+
 /// The user's home directory.
 pub fn home() -> Result<PathBuf, String> {
     if cfg!(windows) {
@@ -52,9 +57,13 @@ impl Paths {
                 env::temp_dir().join(format!("mcp-lazy-{user}"))
             });
         }
+        // Absolute, as the daemon leaves the directory it was started in.
+        let (cache_home, runtime) = (absolute(cache_home), absolute(runtime));
         let cache_dir = cache_home.join("mcp-lazy");
         Ok(Paths {
-            config: var("MCP_LAZY_CONFIG").unwrap_or_else(|| config_home.join("mcp-lazy").join("servers.json")),
+            config: absolute(
+                var("MCP_LAZY_CONFIG").unwrap_or_else(|| config_home.join("mcp-lazy").join("servers.json")),
+            ),
             log: cache_dir.join("daemon.log"),
             cache_dir,
             socket: runtime.join("mcp-lazy.sock"),

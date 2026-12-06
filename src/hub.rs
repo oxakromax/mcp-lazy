@@ -90,7 +90,10 @@ fn split_list(s: &str) -> Vec<String> {
 /// `mcp-lazy hub [--only a,b] [--except a,b]`: what the MCP client runs.
 pub fn run(args: &[String]) -> Result<(), String> {
     let sel = Selection::from_args(args)?;
-    connect::run_with(&format!("{HEADER} {}\n", sel.to_json()), "hub")
+    // Older daemons read only `only` and `except` and ignore `cwd`.
+    let mut header = sel.to_json();
+    header["cwd"] = json!(connect::cwd());
+    connect::run_with(&format!("{HEADER} {header}\n"), "hub")
 }
 
 impl Selection {
@@ -283,6 +286,8 @@ impl Backend {
 struct Hub {
     d: Arc<Daemon>,
     sel: Selection,
+    /// The hub connector's working directory, for servers without `cwd`.
+    cwd: Option<String>,
     writer: Mutex<Stream>,
     /// The same connection, to close it while a write to it is stuck.
     conn: Stream,
@@ -298,7 +303,7 @@ struct Hub {
     sync_lock: Mutex<()>,
 }
 
-pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<Stream>, writer: Stream) {
+pub fn serve(d: Arc<Daemon>, sel: Selection, cwd: Option<String>, reader: BufReader<Stream>, writer: Stream) {
     log!("hub: new session ({})", sel.to_json());
     let conn = match writer.try_clone() {
         Ok(c) => c,
@@ -310,6 +315,7 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<Stream>, writer: 
     let hub = Arc::new(Hub {
         d,
         sel,
+        cwd,
         writer: Mutex::new(writer),
         conn,
         closed: AtomicBool::new(false),
@@ -779,7 +785,7 @@ impl Hub {
             }
             match Spec::from_json(v) {
                 Ok(s) => {
-                    wanted.insert(name.clone(), Some(s));
+                    wanted.insert(name.clone(), Some(s.for_session(self.cwd.as_deref())));
                 }
                 Err(e) => {
                     log!("hub: {name}: {e}");

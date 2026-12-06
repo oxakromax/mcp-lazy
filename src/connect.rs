@@ -3,7 +3,7 @@
 //! Joins the client's stdin/stdout to the daemon's socket and names the server
 //! it wants. Starts the daemon when it is not running. Uses a couple of MB.
 
-use crate::daemon::RUN_HEADER;
+use crate::daemon::{RUN_HEADER, SESSION_LINE};
 use crate::paths::Paths;
 use crate::transport::{self, Stream};
 use crate::{proc, update};
@@ -30,6 +30,10 @@ fn start_daemon(paths: &Paths) -> Result<(), String> {
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     cmd.arg("daemon").stdin(Stdio::null()).stdout(log).stderr(log2);
+    if env::var_os("MCP_LAZY_CONFIG").is_some_and(|v| !v.is_empty()) {
+        // Made absolute: the daemon leaves this directory (see `daemon::run`).
+        cmd.env("MCP_LAZY_CONFIG", &paths.config);
+    }
     // Detached, so it outlives the client that started it.
     proc::spawn_detached(&mut cmd).map_err(|e| format!("cannot start the daemon: {e}"))?;
     Ok(())
@@ -61,7 +65,15 @@ fn connect(paths: &Paths) -> Result<Stream, String> {
 }
 
 pub fn run(name: &str) -> Result<(), String> {
-    run_with(&format!("{name}\n"), name)
+    // The directory goes on a line of its own after the name: a daemon older than
+    // this line drops it (it is not JSON, and no server runs yet) and serves `NAME`.
+    let session = json!({ "cwd": cwd() });
+    run_with(&format!("{name}\n{SESSION_LINE}{session}\n"), name)
+}
+
+/// This process's working directory, where the daemon starts servers that set no `cwd`.
+pub fn cwd() -> Option<String> {
+    env::current_dir().ok().map(|d| d.to_string_lossy().into_owned())
 }
 
 /// Join stdin/stdout to the daemon after sending `header` (one line naming

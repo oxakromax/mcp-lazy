@@ -95,10 +95,11 @@ pub(crate) fn load_all(paths: &Paths) -> Result<Map<String, Value>, String> {
     }
 }
 
-fn load_spec(paths: &Paths, name: &str) -> Result<Spec, String> {
+/// The entry `name` of servers.json, for a session started in `cwd`.
+fn load_spec(paths: &Paths, name: &str, cwd: Option<&str>) -> Result<Spec, String> {
     let all = load_all(paths)?;
     let v = all.get(name).ok_or_else(|| format!("no server named {name:?} in {}", paths.config.display()))?;
-    Spec::from_json(v)
+    Ok(Spec::from_json(v)?.for_session(cwd))
 }
 
 struct Live {
@@ -192,6 +193,8 @@ struct Session {
     name: String,
     /// Started by `mcp-lazy run`: its spec came with the connection, not from servers.json.
     adhoc: bool,
+    /// The connector's working directory, for servers.json entries without `cwd`.
+    cwd: Option<String>,
     started: Instant,
     spec: Mutex<Spec>,
     writer: Mutex<Stream>,
@@ -426,7 +429,7 @@ impl Session {
         // change of `lifetime_tool` does not show in the cached lists.
         let offered = self.lifetime_tool();
         if !self.adhoc {
-            match load_spec(&self.d.paths, &self.name) {
+            match load_spec(&self.d.paths, &self.name, self.cwd.as_deref()) {
                 Ok(spec) => {
                     // A shared server with other settings is another process: attach anew on the next call.
                     let mut link = lock(&self.link);
@@ -760,6 +763,26 @@ pub(crate) const STATUS_HEADER: &str = "@status";
 pub(crate) const RUN_HEADER: &str = "@run ";
 /// First line of `mcp-lazy keep` / `stop`: `@control {"server", "action", "secs"}`.
 pub(crate) const CONTROL_HEADER: &str = "@control ";
+/// Second line of a `connect` connection, after the server name: `@session {"cwd"}`.
+/// Optional: connectors older than it send the client's first message instead.
+pub(crate) const SESSION_LINE: &str = "@session ";
+
+/// `cwd` of a JSON header (`@session`, `@hub`).
+fn header_cwd(json: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json.trim()).ok()?;
+    v.get("cwd")?.as_str().filter(|d| !d.is_empty()).map(String::from)
+}
+
+/// The directory a `SESSION_LINE` names, if the connector sent one. No client
+/// message starts with `@`, so the first byte tells.
+fn session_cwd(reader: &mut BufReader<Stream>) -> Option<String> {
+    if reader.fill_buf().ok()?.first() != Some(&b'@') {
+        return None;
+    }
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    header_cwd(line.strip_prefix(SESSION_LINE)?)
+}
 
 fn control_request(d: &Daemon, req: &str) -> Value {
     let parsed: Result<(String, Action), String> = (|| {
@@ -860,8 +883,9 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             return Ok(());
         }
         if let Some(selection) = name.strip_prefix(hub::HEADER) {
+            let cwd = header_cwd(selection);
             let selection = hub::Selection::from_header(selection)?;
-            hub::serve(Arc::clone(&d), selection, reader, writer);
+            hub::serve(Arc::clone(&d), selection, cwd, reader, writer);
             return Ok(());
         }
         if name.trim().is_empty() {
@@ -875,6 +899,7 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             let _ = transport::connect(&d.paths);
             return Ok(());
         }
+        let mut cwd = None;
         let (name, spec, adhoc) = if let Some(json) = name.strip_prefix(RUN_HEADER) {
             match adhoc_spec(json.trim_end()) {
                 Ok((name, spec)) => (name, spec, true),
@@ -885,7 +910,8 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             if !valid_name(&name) {
                 return reject(reader, writer, &name, "invalid server name");
             }
-            match load_spec(&d.paths, &name) {
+            cwd = session_cwd(&mut reader);
+            match load_spec(&d.paths, &name, cwd.as_deref()) {
                 Ok(spec) => (name, spec, false),
                 Err(e) => return reject(reader, writer, &name, &e),
             }
@@ -895,6 +921,7 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             d: Arc::clone(&d),
             name,
             adhoc,
+            cwd,
             started: Instant::now(),
             spec: Mutex::new(spec),
             writer: Mutex::new(writer),
@@ -968,8 +995,19 @@ fn auto_import_loop(d: &Daemon) {
     }
 }
 
+/// Leave the directory of the client that started the daemon: it would stay busy
+/// while the daemon runs, and every server without `cwd` would inherit it.
+/// Sessions say where their servers start (`Spec::session_cwd`); shared ones start here.
+fn leave_start_dir() {
+    let at_home = crate::paths::home().is_ok_and(|h| std::env::set_current_dir(h).is_ok());
+    if !at_home {
+        let _ = std::env::set_current_dir("/");
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let paths = Paths::new()?;
+    leave_start_dir();
     let runtime = paths.runtime_dir();
     if !runtime.exists() {
         let mut b = fs::DirBuilder::new();
