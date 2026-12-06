@@ -639,6 +639,12 @@ With five sessions open, that is one process instead of five.
   later is killed. "Whatever is left" includes the processes a launcher such as
   `npx` or `uvx` started: on Linux and macOS the server's process group, on
   Windows a job object. The idle timer stops a server the same way.
+- **A server that never answers is given up on.** A real server gets 90 seconds
+  (`MCP_LAZY_START_TIMEOUT`) to answer `initialize`. After that it is killed,
+  with what it started, and the calls that waited for it fail with an error that
+  says so and shows its last stderr lines; the next call starts it again.
+  Meanwhile the session still answers `ping` and the cached lists, and a client
+  that leaves ends the start at once.
 - **With `connect`, a new server needs a new session.** Clients open one
   connection per configured entry when a session starts, and a proxy cannot make
   them open another. The hub avoids this at the cost of prefixed names.
@@ -716,6 +722,7 @@ On Windows: `Get-Process mcp-lazy | Stop-Process`, then optionally remove
 | `MCP_LAZY_CONFIG` | `$XDG_CONFIG_HOME/mcp-lazy/servers.json` | server definitions |
 | `MCP_LAZY_DAEMON_IDLE` | `600` | seconds the daemon stays up with no connections |
 | `MCP_LAZY_UPDATE_CHECK` | `30` | seconds between checks for updated servers, per session |
+| `MCP_LAZY_START_TIMEOUT` | `90` | seconds a real server gets to answer `initialize` before it is killed and the calls waiting for it fail |
 | `MCP_LAZY_AUTO_IMPORT_CHECK` | `15` | seconds between checks of the clients' files for auto-import |
 | `MCP_LAZY_NO_UPDATE_CHECK` | unset | `1` turns off the daily check for a new mcp-lazy release |
 | `MCP_LAZY_AUTO_UPDATE` | unset | `1` installs a new release by itself instead of only saying so |

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -376,6 +377,10 @@ pub fn hint(what: &str, stderr: &[String]) -> Option<&'static str> {
         Some("a port the server needs is taken; another copy may be running")
     } else if has(&["the server closed its output"]) {
         Some("the server exited during start-up; its stderr above usually says why")
+    } else if has(&["did not answer `initialize`"]) {
+        Some(
+            "the server started but stayed silent: it may be waiting for the network, a login or an answer on its terminal; run its command by hand to see",
+        )
     } else {
         None
     }
@@ -441,20 +446,126 @@ pub fn handshake(server: &mut Server, out: &mut BufReader<ChildStdout>, init_par
     Ok(r.get("result").cloned().unwrap_or(Value::Null))
 }
 
+/// How a start ended. Whoever moves it on from `Pending` first, under the
+/// attempt's lock, decides: the handshake returning, the watchdog (the
+/// deadline passed) or `Abort::cancel` (the clients left).
+#[derive(Clone, Copy, PartialEq)]
+enum Outcome {
+    Pending,
+    Finished,
+    TimedOut,
+    Cancelled,
+}
+
+type Kill = Box<dyn FnOnce() + Send>;
+
+/// One start in progress: how it ended, and the way to kill its server while
+/// `start` is blocked reading the answer to `initialize`.
+struct Attempt {
+    st: Mutex<(Outcome, Option<Kill>)>,
+}
+
+impl Attempt {
+    /// Kill the server, so the blocked read sees its output close. Does
+    /// nothing once the start has ended some other way.
+    fn stop(&self, why: Outcome) {
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        if st.0 == Outcome::Pending {
+            st.0 = why;
+            // Under the lock: `start` reaps the server only after `settle`, so
+            // the kill cannot reach a process that got its id afterwards.
+            if let Some(kill) = st.1.take() {
+                kill();
+            }
+        }
+    }
+
+    /// The handshake returned: from here on nothing kills the server behind
+    /// its owner's back. Says how the start ended.
+    fn settle(&self) -> Outcome {
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        if st.0 == Outcome::Pending {
+            st.0 = Outcome::Finished;
+        }
+        st.1 = None;
+        st.0
+    }
+}
+
+/// Lets another thread give up on the starts of one session, hub server or
+/// shared server when its clients have left: `cancel` kills the server of the
+/// start in progress and makes every later start fail at once.
+#[derive(Default)]
+pub struct Abort {
+    /// Whether it was cancelled, and the start in progress.
+    st: Mutex<(bool, Option<Arc<Attempt>>)>,
+}
+
+impl Abort {
+    pub fn cancel(&self) {
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        st.0 = true;
+        if let Some(a) = st.1.take() {
+            a.stop(Outcome::Cancelled);
+        }
+    }
+
+    fn begin(&self, attempt: &Arc<Attempt>) {
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        if st.0 {
+            attempt.stop(Outcome::Cancelled);
+        } else {
+            st.1 = Some(Arc::clone(attempt));
+        }
+    }
+
+    fn end(&self, attempt: &Arc<Attempt>) {
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        if st.1.as_ref().is_some_and(|a| Arc::ptr_eq(a, attempt)) {
+            st.1 = None;
+        }
+    }
+}
+
 /// Spawn and handshake. Errors carry a hint and the server's last stderr lines.
-pub fn start(name: &str, spec: &Spec, init_params: &Value) -> Result<(Server, BufReader<ChildStdout>, Value), String> {
+/// A server that has not answered `initialize` after `timeout`, or whose start
+/// `abort` cancels meanwhile, is killed with everything it started.
+pub fn start(
+    name: &str,
+    spec: &Spec,
+    init_params: &Value,
+    timeout: Duration,
+    abort: &Abort,
+) -> Result<(Server, BufReader<ChildStdout>, Value), String> {
     let (mut srv, mut out) = spawn(name, spec).map_err(|e| {
         let what = format!("cannot start `{}`: {e}", spec.command);
         explain(&what, &[])
     })?;
-    match handshake(&mut srv, &mut out, init_params) {
-        Ok(init) => Ok((srv, out, init)),
-        Err(e) => {
-            let msg = srv.explain(&e);
-            srv.finish();
-            Err(msg)
-        }
+    let attempt = Arc::new(Attempt { st: Mutex::new((Outcome::Pending, Some(Box::new(srv.killer())))) });
+    abort.begin(&attempt);
+    let (done, watchdog) = mpsc::channel::<()>();
+    {
+        let attempt = Arc::clone(&attempt);
+        thread::spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = watchdog.recv_timeout(timeout) {
+                attempt.stop(Outcome::TimedOut);
+            }
+        });
     }
+    let shook = handshake(&mut srv, &mut out, init_params);
+    drop(done);
+    let outcome = attempt.settle();
+    abort.end(&attempt);
+    let failure = match (outcome, shook) {
+        // Killed, even if the answer arrived just as the deadline passed.
+        (Outcome::TimedOut, _) => format!("the server did not answer `initialize` within {}s", timeout.as_secs()),
+        (Outcome::Cancelled, _) => "the start was cancelled: its client left".to_string(),
+        (_, Ok(init)) => return Ok((srv, out, init)),
+        (_, Err(e)) => e,
+    };
+    let msg = srv.explain(&failure);
+    srv.finish();
+    Err(msg)
 }
 
 #[cfg(test)]
@@ -513,5 +624,49 @@ mod tests {
         let windows = "cannot start `/nonexistent/x`: The system cannot find the path specified. (os error 3)";
         assert!(hint(windows, &[]).unwrap().contains("not found"));
         assert!(hint("cannot start `x`: Access is denied. (os error 5)", &[]).unwrap().contains("permission"));
+    }
+
+    /// An attempt whose kill adds one to the counter.
+    fn attempt(kills: &Arc<Mutex<u32>>) -> Arc<Attempt> {
+        let kills = Arc::clone(kills);
+        let kill: Kill = Box::new(move || *kills.lock().unwrap() += 1);
+        Arc::new(Attempt { st: Mutex::new((Outcome::Pending, Some(kill))) })
+    }
+
+    #[test]
+    fn a_start_ends_one_way_only() {
+        let kills = Arc::new(Mutex::new(0));
+        // The deadline passes first: the server is killed once, whatever comes after.
+        let a = attempt(&kills);
+        a.stop(Outcome::TimedOut);
+        a.stop(Outcome::Cancelled);
+        assert!(a.settle() == Outcome::TimedOut);
+        assert_eq!(*kills.lock().unwrap(), 1);
+        // The handshake returns first: a late watchdog or cancel leaves the server alone.
+        let a = attempt(&kills);
+        assert!(a.settle() == Outcome::Finished);
+        a.stop(Outcome::TimedOut);
+        assert!(a.settle() == Outcome::Finished);
+        assert_eq!(*kills.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn cancel_ends_the_start_in_progress_and_later_ones() {
+        let kills = Arc::new(Mutex::new(0));
+        let abort = Abort::default();
+        // A start that ended is not touched by a later cancel.
+        let ended = attempt(&kills);
+        abort.begin(&ended);
+        assert!(ended.settle() == Outcome::Finished);
+        abort.end(&ended);
+        let running = attempt(&kills);
+        abort.begin(&running);
+        abort.cancel();
+        assert!(running.settle() == Outcome::Cancelled);
+        assert_eq!(*kills.lock().unwrap(), 1);
+        let late = attempt(&kills);
+        abort.begin(&late);
+        assert!(late.settle() == Outcome::Cancelled);
+        assert_eq!(*kills.lock().unwrap(), 2);
     }
 }

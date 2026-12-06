@@ -11,6 +11,11 @@
 //! After `idle_timeout` with no traffic and no request in flight the real
 //! server is stopped; the next request starts it again.
 //!
+//! A start runs on its own thread: meanwhile the connection is served as above
+//! and what needs the server waits. A server that has not answered `initialize`
+//! after `MCP_LAZY_START_TIMEOUT` is killed and what waited fails; a client that
+//! leaves ends the start.
+//!
 //! Updates: every `UPDATE_CHECK` the session re-reads its entry in servers.json
 //! and the cache key (executable, key_files). When the lists changed and the
 //! real server is not running, the client gets `notifications/*/list_changed`.
@@ -39,6 +44,8 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_DAEMON_IDLE_SECS: u64 = 600;
 const DEFAULT_UPDATE_CHECK_SECS: u64 = 30;
+/// How long a real server started for a request gets to answer `initialize`.
+const DEFAULT_START_TIMEOUT_SECS: u64 = 90;
 
 /// Sent instead of a server name by `mcp-lazy update`: stop taking connections,
 /// let a new daemon (the new binary) take over, finish the current sessions, exit.
@@ -107,6 +114,8 @@ pub(crate) struct Daemon {
     pub(crate) cache: Cache,
     active: Mutex<(usize, Instant)>,
     pub(crate) update_check: Duration,
+    /// A real server that has not answered `initialize` by then is killed.
+    pub(crate) start_timeout: Duration,
     started: Instant,
     /// Every open connection, for `mcp-lazy status`, `keep` and `stop`.
     sessions: Mutex<BTreeMap<u64, Weak<dyn Control>>>,
@@ -199,6 +208,10 @@ struct Session {
     list_ids: Mutex<HashSet<String>>,
     /// For a shared server: this session's attachment, made on its first request.
     link: Mutex<Option<Link>>,
+    /// While the real server starts: the client's lines waiting for it, in order.
+    starting: Mutex<Option<Vec<Vec<u8>>>>,
+    /// Ends a start in progress when the client leaves.
+    abort: server::Abort,
 }
 
 impl Sink for Session {
@@ -369,9 +382,11 @@ impl Session {
     fn status_json(&self) -> Value {
         let spec = lock(&self.spec).clone();
         let shared = lock(&self.link).as_ref().map(Link::status_json);
+        let starting = lock(&self.starting).is_some();
         let mut v = match (shared, lock(&self.live).as_ref()) {
             (Some(v), _) => v,
             (None, Some(l)) => server_status(l.server.pid(), l.last, l.in_flight.len()),
+            (None, None) if starting => json!({"state": "starting"}),
             (None, None) => json!({"state": "sleeping"}),
         };
         v["shared"] = json!(spec.shared);
@@ -448,17 +463,67 @@ impl Session {
         }
     }
 
-    /// Start the real server, run the handshake, and start copying its output to the client.
-    fn start(self: &Arc<Self>) -> Result<(), String> {
-        let params = lock(&self.init_params).clone().ok_or("not initialized")?;
-        let spec = lock(&self.spec).clone();
-        let (srv, out, _) = server::start(&self.name, &spec, &params)?;
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *lock(&self.live) = Some(Live { server: srv, in_flight: HashSet::new(), last: Instant::now(), generation });
-        let me = Arc::clone(self);
-        thread::spawn(move || me.pump(out, generation));
-        log!("{}: started the real server", self.name);
-        Ok(())
+    /// Start the real server and run the handshake, on a thread of its own so
+    /// the session goes on answering pings and sees its client leave. Then send
+    /// the server what waited for it and start copying its output to the client.
+    fn start(self: Arc<Self>) {
+        let started = (|| {
+            let params = lock(&self.init_params).clone().ok_or("not initialized")?;
+            let spec = lock(&self.spec).clone();
+            server::start(&self.name, &spec, &params, self.d.start_timeout, &self.abort)
+        })();
+        // Held until the server has what waited: lines read meanwhile go after those.
+        let mut starting = lock(&self.starting);
+        let queue = starting.take().unwrap_or_default();
+        let (unsent, why) = match started {
+            Ok((srv, out, _)) => {
+                let mut live = lock(&self.live);
+                if self.closed.load(Ordering::SeqCst) {
+                    // The client left while it was starting.
+                    drop(live);
+                    drop(starting);
+                    srv.finish();
+                    return;
+                }
+                let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                let l = live.insert(Live { server: srv, in_flight: HashSet::new(), last: Instant::now(), generation });
+                let unsent: Vec<Vec<u8>> = queue
+                    .into_iter()
+                    .filter(|raw| !Self::pass(l, raw, serde_json::from_slice::<Value>(raw).ok().as_ref()))
+                    .collect();
+                drop(live);
+                drop(starting);
+                let me = Arc::clone(&self);
+                thread::spawn(move || me.pump(out, generation));
+                log!("{}: started the real server", self.name);
+                (unsent, "the MCP server exited before answering".to_string())
+            }
+            Err(e) => {
+                drop(starting);
+                log!("{}: {e}", self.name);
+                (queue, format!("mcp-lazy: {}: {e}", self.name))
+            }
+        };
+        for raw in unsent {
+            if let Ok(m) = serde_json::from_slice::<Value>(&raw)
+                && let (Some(id), Some(_)) = (m.get("id"), m.get("method"))
+            {
+                self.reply_error(id, -32603, &why);
+            }
+        }
+    }
+
+    /// Keep a client line for the server that is starting, or pass it on if
+    /// that start has just finished. Returns false when there is neither.
+    fn hold(&self, raw: &[u8], msg: Option<&Value>) -> bool {
+        let mut starting = lock(&self.starting);
+        match starting.as_mut() {
+            Some(queue) => {
+                queue.push(raw.to_vec());
+                true
+            }
+            None => self.forward(raw, msg),
+        }
     }
 
     /// Server -> client. Tracks answered requests; when the server exits, fails
@@ -554,6 +619,12 @@ impl Session {
         }
         let mut live = lock(&self.live);
         let Some(l) = live.as_mut() else { return false };
+        Self::pass(l, raw, msg)
+    }
+
+    /// Write one client line to a live server, tracking the request it carries.
+    /// Returns false when the server did not take it.
+    fn pass(l: &mut Live, raw: &[u8], msg: Option<&Value>) -> bool {
         if let Some(m) = msg {
             match (m.get("method").and_then(Value::as_str), m.get("id")) {
                 (Some("notifications/cancelled"), _) => {
@@ -620,7 +691,11 @@ impl Session {
                 }
                 continue;
             }
-            let Some(id) = id else { continue }; // notifications while the server is down
+            let Some(id) = id else {
+                // A notification: dropped while the server is down, kept for one that is starting.
+                self.hold(&raw, Some(&msg));
+                continue;
+            };
             if method == "ping" {
                 self.send(&json!({"jsonrpc": "2.0", "id": id, "result": {}}));
                 continue;
@@ -651,6 +726,10 @@ impl Session {
             if method.is_empty() {
                 continue; // a response to a server request, but the server is gone
             }
+            // The server is starting already: this waits for it too.
+            if self.hold(&raw, Some(&msg)) {
+                continue;
+            }
             // Pick up an update before starting, so the client hears about new tools.
             self.check_update();
             if self.is_shared() {
@@ -660,17 +739,9 @@ impl Session {
                 }
                 continue;
             }
-            match self.start() {
-                Ok(()) => {
-                    if !self.forward(&raw, Some(&msg)) {
-                        self.reply_error(&id, -32603, "the MCP server exited before answering");
-                    }
-                }
-                Err(e) => {
-                    log!("{}: {e}", self.name);
-                    self.reply_error(&id, -32603, &format!("mcp-lazy: {}: {e}", self.name));
-                }
-            }
+            *lock(&self.starting) = Some(vec![raw]);
+            let me = Arc::clone(self);
+            thread::spawn(move || me.start());
         }
     }
 }
@@ -826,6 +897,8 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             keep_until: Mutex::new(None),
             list_ids: Mutex::new(HashSet::new()),
             link: Mutex::new(None),
+            starting: Mutex::new(None),
+            abort: server::Abort::default(),
         });
         {
             let s = Arc::clone(&session);
@@ -836,6 +909,8 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
         session.run(reader);
         d.unregister(reg);
         session.closed.store(true, Ordering::SeqCst);
+        // A server that is still starting has nobody left to start for.
+        session.abort.cancel();
         let _ = lock(&session.writer).shutdown(Shutdown::Both);
         drop(lock(&session.link).take());
         if let Some(l) = lock(&session.live).take() {
@@ -910,15 +985,17 @@ pub fn run() -> Result<(), String> {
     log!("listening on {} (servers: {})", listener.describe(&paths), paths.config.display());
 
     let idle = env_secs("MCP_LAZY_DAEMON_IDLE", DEFAULT_DAEMON_IDLE_SECS);
+    let start_timeout = env_secs("MCP_LAZY_START_TIMEOUT", DEFAULT_START_TIMEOUT_SECS).max(Duration::from_secs(1));
     let d = Arc::new(Daemon {
         paths,
         cache: Cache::default(),
         active: Mutex::new((0, Instant::now())),
         update_check: env_secs("MCP_LAZY_UPDATE_CHECK", DEFAULT_UPDATE_CHECK_SECS),
+        start_timeout,
         started: Instant::now(),
         sessions: Mutex::new(BTreeMap::new()),
         next_session: AtomicU64::new(1),
-        shared: Pool::default(),
+        shared: Pool::new(start_timeout),
     });
 
     {

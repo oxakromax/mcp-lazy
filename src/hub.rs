@@ -209,6 +209,8 @@ struct Backend {
     internal: Mutex<HashMap<String, mpsc::Sender<Value>>>,
     /// For a shared server: this hub's attachment, made on its first request.
     link: Mutex<Option<Link>>,
+    /// Ends a start in progress when the client leaves.
+    abort: server::Abort,
 }
 
 /// Hands a shared server's messages for this hub to the hub, as its pump would.
@@ -242,6 +244,7 @@ impl Backend {
             generation: AtomicU64::new(0),
             internal: Mutex::new(HashMap::new()),
             link: Mutex::new(None),
+            abort: server::Abort::default(),
         }
     }
 
@@ -312,6 +315,8 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<Stream>, writer: 
     let _ = lock(&hub.writer).shutdown(Shutdown::Both);
     let all: Vec<Arc<Backend>> = lock(&hub.backends).values().cloned().collect();
     for b in all {
+        // A server that is still starting has nobody left to start for.
+        b.abort.cancel();
         drop(lock(&b.link).take());
         let live = lock(&b.st).live.take();
         if let Some(l) = live {
@@ -533,7 +538,7 @@ impl Hub {
     fn start(self: Arc<Self>, b: Arc<Backend>) {
         let params = lock(&self.init_params).clone().unwrap_or_else(|| json!({}));
         let spec = lock(&b.st).spec.clone();
-        let started = server::start(&b.name, &spec, &params);
+        let started = server::start(&b.name, &spec, &params, self.d.start_timeout, &b.abort);
         match started {
             Ok((srv, out, init)) => {
                 let generation = b.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -546,6 +551,14 @@ impl Hub {
                     let _ = live.server.send(&msg);
                 }
                 let mut st = lock(&b.st);
+                if self.closed.load(Ordering::SeqCst) {
+                    // The client left while it was starting.
+                    st.starting = false;
+                    st.queue.clear();
+                    drop(st);
+                    live.server.finish();
+                    return;
+                }
                 for (raw, track) in std::mem::take(&mut st.queue) {
                     if let Some(k) = track {
                         live.in_flight.insert(k);

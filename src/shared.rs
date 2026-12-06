@@ -42,9 +42,10 @@ pub(crate) trait Sink: Send + Sync {
 type Map = Arc<Mutex<HashMap<String, Arc<Shared>>>>;
 
 /// The daemon's shared servers.
-#[derive(Default)]
 pub(crate) struct Pool {
     map: Map,
+    /// How long a server gets to answer `initialize`.
+    start_timeout: Duration,
 }
 
 /// The capabilities a client may have that let a server ask it something.
@@ -61,6 +62,10 @@ fn needed_cap(method: &str) -> Option<&'static str> {
 }
 
 impl Pool {
+    pub(crate) fn new(start_timeout: Duration) -> Pool {
+        Pool { map: Map::default(), start_timeout }
+    }
+
     /// Attach a session to the shared server for `name` with these settings
     /// (started on the first request). Dropping the link detaches it.
     pub(crate) fn link(
@@ -96,6 +101,8 @@ impl Pool {
             spec: spec.clone(),
             init_params: init_params.clone(),
             pool: Arc::clone(&self.map),
+            start_timeout: self.start_timeout,
+            abort: server::Abort::default(),
             st: Mutex::new(St::default()),
             next: AtomicU64::new(1),
             generation: AtomicU64::new(0),
@@ -156,6 +163,9 @@ pub(crate) struct Shared {
     spec: Spec,
     init_params: Value,
     pool: Map,
+    start_timeout: Duration,
+    /// Ends a start in progress when the last session leaves.
+    abort: server::Abort,
     st: Mutex<St>,
     next: AtomicU64,
     generation: AtomicU64,
@@ -208,7 +218,7 @@ impl Shared {
             }
             params["capabilities"] = caps;
         }
-        match server::start(&self.name, &self.spec, &params) {
+        match server::start(&self.name, &self.spec, &params, self.start_timeout, &self.abort) {
             Ok((mut srv, out, _)) => {
                 let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut st = lock(&self.st);
@@ -405,6 +415,8 @@ impl Shared {
         st.queue.clear();
         st.pending.clear();
         drop(st);
+        // A server that is still starting has nobody left to start for.
+        self.abort.cancel();
         {
             let mut map = lock(&self.pool);
             if map.get(&self.key).is_some_and(|s| std::ptr::eq(Arc::as_ptr(s), self)) {

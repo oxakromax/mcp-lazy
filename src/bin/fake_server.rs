@@ -61,6 +61,12 @@ fn main() {
         let Ok(line) = line else { break };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
         let Some(id) = msg.get("id").cloned() else { continue };
+        // `--hang-init FILE`: `initialize` is not answered while FILE exists,
+        // like a server waiting for the network or a login.
+        let hang = args.iter().position(|a| a == "--hang-init").and_then(|i| args.get(i + 1));
+        while msg["method"] == "initialize" && hang.is_some_and(|f| fs::metadata(f).is_ok()) {
+            thread::sleep(Duration::from_millis(50));
+        }
         let result = match msg.get("method").and_then(Value::as_str).unwrap_or("") {
             "initialize" => {
                 let caps =

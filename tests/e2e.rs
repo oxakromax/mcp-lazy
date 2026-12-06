@@ -1353,3 +1353,263 @@ fn the_hub_and_connect_share_one_process() {
     assert_eq!(pid_of(&c.call_text(3, "echo")), pid_of(&direct), "still up for the other session");
     c.close();
 }
+
+// A real start that never answers `initialize`: `--hang-init FILE` of the fake
+// server, with MCP_LAZY_START_TIMEOUT short (the timeout) or long (the client leaving).
+
+fn call(id: u64, tool: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": {}}})
+}
+
+/// The pids a fake server wrote to `file` (the last word of each line).
+fn pids_in(file: &Path) -> Vec<u32> {
+    let text = fs::read_to_string(file).unwrap_or_default();
+    text.lines().filter_map(|l| l.split_whitespace().last()?.parse().ok()).collect()
+}
+
+/// The sessions `mcp-lazy status` lists; none when the daemon is not running.
+fn sessions(w: &World) -> Vec<Value> {
+    let out = w.command_with(&["status", "--json"]).stdin(Stdio::null()).output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    v["sessions"].as_array().cloned().unwrap_or_default()
+}
+
+/// Close a client's stdin without waiting for its process: `Client::close`
+/// would wait for ever on a session the daemon does not end.
+fn hang_up(c: Client) -> Child {
+    let Client { child, stdin, .. } = c;
+    drop(stdin);
+    child
+}
+
+/// Whether a client process ends by itself.
+fn exits(mut child: Child) -> bool {
+    let ended = wait_until(Duration::from_secs(10), || matches!(child.try_wait(), Ok(Some(_))));
+    if !ended {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    ended
+}
+
+/// Whether the daemon idles out (MCP_LAZY_DAEMON_IDLE is one second in tests).
+fn daemon_exits(w: &World) -> bool {
+    let (sock, endpoint) = (w.root.join("run/mcp-lazy.sock"), w.root.join("run/mcp-lazy.endpoint"));
+    wait_until(Duration::from_secs(10), || !sock.exists() && !endpoint.exists())
+}
+
+fn timed_out(r: &Value, secs: u64) -> bool {
+    r["error"]["message"].as_str().is_some_and(|m| m.contains(&format!("did not answer `initialize` within {secs}s")))
+}
+
+#[test]
+fn a_start_that_never_answers_times_out_and_the_next_call_starts_again() {
+    let mut w = World::new("start-timeout");
+    w.set_env("MCP_LAZY_START_TIMEOUT", "2");
+    let (hang, children) = (w.root.join("hang"), w.root.join("children"));
+    // Like `npx` -> `node`: the kill has to reach what the server started too.
+    w.servers(json!({"fake": w.fake(json!({"args": ["--child", children, "--hang-init", hang]}))}));
+    let mut c = w.client("fake");
+    c.init();
+    assert_eq!(w.starts(), 1, "only the probe ran");
+
+    fs::write(&hang, "").unwrap();
+    let asked = Instant::now();
+    c.send(call(2, "echo"));
+    // Meanwhile the session answers what needs no server.
+    let pong = c.request(3, "ping", json!({}));
+    assert!(pong.get("result").is_some(), "{pong}");
+    assert!(!c.notes.iter().any(|m| m["id"] == 2), "the ping was answered during the start");
+    let r = c.answer(2, "tools/call");
+    assert!(timed_out(&r, 2), "{r}");
+    assert!(asked.elapsed() >= Duration::from_secs(2), "{:?}", asked.elapsed());
+
+    let mut pids = pids_in(&w.marker);
+    assert_eq!(pids.len(), 2, "the probe and the start that hung");
+    pids.remove(0);
+    pids.push(pids_in(&children)[1]);
+    let gone = wait_until(Duration::from_secs(5), || pids.iter().all(|p| !alive(*p)));
+    assert!(gone, "still running after the timeout: {pids:?}\n{}", w.log());
+    let s = sessions(&w);
+    assert!(s.len() == 1 && s[0]["state"] == "sleeping", "{s:?}");
+
+    // Once the cause is gone the next call starts it again.
+    fs::remove_file(&hang).unwrap();
+    assert!(c.call_text(4, "echo").ends_with("tool=echo"));
+    assert_eq!(w.starts(), 3);
+    c.close();
+}
+
+#[test]
+fn calls_made_while_the_server_starts_wait_for_it() {
+    let mut w = World::new("start-queue");
+    w.set_env("MCP_LAZY_START_TIMEOUT", "120");
+    let hang = w.root.join("hang");
+    w.servers(json!({"fake": w.fake(json!({"args": ["--hang-init", hang]}))}));
+    let mut c = w.client("fake");
+    c.init();
+    fs::write(&hang, "").unwrap();
+    c.send(call(2, "echo"));
+    assert!(wait_until(Duration::from_secs(10), || w.starts() == 2), "{}", w.log());
+    c.send(call(3, "sleep"));
+    let pong = c.request(4, "ping", json!({}));
+    assert!(pong.get("result").is_some(), "{pong}");
+    assert!(!c.notes.iter().any(|m| m["id"] == 2 || m["id"] == 3), "nothing is answered before the server is up");
+
+    // The server answers at last: both calls reach it, the first one first.
+    fs::remove_file(&hang).unwrap();
+    let first = c.answer(2, "tools/call");
+    assert!(!c.notes.iter().any(|m| m["id"] == 3), "answered in the order asked");
+    let second = c.answer(3, "tools/call");
+    let text = |r: &Value| r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    assert!(text(&first).ends_with("tool=echo") && text(&second).ends_with("tool=sleep"));
+    assert_eq!(pid_of(&text(&first)), pid_of(&text(&second)), "one server for both");
+    assert_eq!(w.starts(), 2, "the probe and one start");
+    c.close();
+}
+
+#[test]
+fn closing_the_client_cancels_a_start_that_never_answers() {
+    let mut w = World::new("start-cancel");
+    // Long enough that only the client leaving explains the server's end.
+    w.set_env("MCP_LAZY_START_TIMEOUT", "120");
+    let (hang, children) = (w.root.join("hang"), w.root.join("children"));
+    w.servers(json!({"fake": w.fake(json!({"args": ["--child", children, "--hang-init", hang]}))}));
+    let mut c = w.client("fake");
+    c.init();
+    fs::write(&hang, "").unwrap();
+    c.send(call(2, "echo"));
+    let started =
+        wait_until(Duration::from_secs(10), || pids_in(&w.marker).len() == 2 && pids_in(&children).len() == 2);
+    assert!(started, "{}", w.log());
+    let pids = [pids_in(&w.marker)[1], pids_in(&children)[1]];
+    assert!(alive(pids[0]), "the server is starting");
+    let s = sessions(&w);
+    assert!(s.len() == 1 && s[0]["state"] == "starting", "{s:?}");
+
+    let client = hang_up(c);
+    let gone = wait_until(Duration::from_secs(10), || pids.iter().all(|p| !alive(*p)));
+    assert!(gone, "still running after the client left: {pids:?}\n{}", w.log());
+    assert!(exits(client), "connect should end with its session");
+    assert!(sessions(&w).is_empty(), "the session is gone");
+    assert!(daemon_exits(&w), "the daemon should idle out\n{}", w.log());
+}
+
+#[test]
+fn a_shared_start_that_never_answers_fails_every_waiting_session() {
+    let mut w = World::new("shared-start-timeout");
+    w.set_env("MCP_LAZY_START_TIMEOUT", "2");
+    let hang = w.root.join("hang");
+    w.servers(json!({"api": w.fake(json!({"shared": true, "args": ["--hang-init", hang]}))}));
+    let mut a = w.client("api");
+    a.init();
+    let mut b = w.client("api");
+    b.init();
+    fs::write(&hang, "").unwrap();
+    a.send(call(2, "echo"));
+    b.send(call(2, "echo"));
+    for c in [&mut a, &mut b] {
+        let r = c.answer(2, "tools/call");
+        assert!(timed_out(&r, 2), "{r}");
+    }
+    let pids = pids_in(&w.marker);
+    assert_eq!(pids.len(), 2, "the probe and one start for both sessions");
+    assert!(wait_until(Duration::from_secs(5), || !alive(pids[1])), "the server that hung should be gone");
+    let s = sessions(&w);
+    assert!(s.len() == 2 && s.iter().all(|s| s["state"] == "sleeping"), "{s:?}");
+
+    fs::remove_file(&hang).unwrap();
+    let (ta, tb) = (a.call_text(3, "echo"), b.call_text(3, "echo"));
+    assert_eq!(pid_of(&ta), pid_of(&tb), "one process answered both");
+    assert_eq!(w.starts(), 3);
+    a.close();
+    b.close();
+}
+
+#[test]
+fn a_shared_start_is_cancelled_when_its_last_session_leaves() {
+    let mut w = World::new("shared-start-cancel");
+    w.set_env("MCP_LAZY_START_TIMEOUT", "120");
+    let hang = w.root.join("hang");
+    w.servers(json!({"api": w.fake(json!({"shared": true, "args": ["--hang-init", hang]}))}));
+    let mut a = w.client("api");
+    a.init();
+    let mut b = w.client("api");
+    b.init();
+    fs::write(&hang, "").unwrap();
+    a.send(call(2, "echo"));
+    b.send(call(2, "echo"));
+    let waiting = |n: usize| {
+        let s = sessions(&w);
+        s.len() == n && s.iter().all(|s| s["state"] == "starting" && s["shared_by"] == n)
+    };
+    // Both wait for the one start, whose process is up.
+    let started = wait_until(Duration::from_secs(10), || waiting(2) && w.starts() == 2);
+    assert!(started, "{:?}\n{}", sessions(&w), w.log());
+    let pids = pids_in(&w.marker);
+
+    // One session leaving does not end a start the other still waits for.
+    let a = hang_up(a);
+    assert!(wait_until(Duration::from_secs(10), || waiting(1)), "{:?}", sessions(&w));
+    assert!(alive(pids[1]), "still starting for the other session");
+    assert!(exits(a));
+
+    // The last one does.
+    let b = hang_up(b);
+    assert!(wait_until(Duration::from_secs(10), || !alive(pids[1])), "{}", w.log());
+    assert!(exits(b));
+    assert_eq!(w.starts(), 2);
+    assert!(daemon_exits(&w), "the daemon should idle out\n{}", w.log());
+}
+
+/// The hub's server `name`, which does not answer `initialize` while `hang` exists.
+fn hanging(w: &World, name: &str, hang: &Path) -> Value {
+    let mut s = w.named(name, "x", false);
+    s["args"].as_array_mut().unwrap().extend([json!("--hang-init"), json!(hang)]);
+    s
+}
+
+#[test]
+fn the_hub_times_out_a_start_that_never_answers() {
+    let mut w = World::new("hub-start-timeout");
+    w.set_env("MCP_LAZY_START_TIMEOUT", "2");
+    let hang = w.root.join("hang");
+    w.servers(json!({"one": hanging(&w, "one", &hang), "two": w.named("two", "y", false)}));
+    let mut h = w.hub(&[]);
+    h.init();
+    fs::write(&hang, "").unwrap();
+    h.send(call(2, "one__x"));
+    // The hub's other servers are not held up.
+    assert!(h.call_text(3, "two__y").ends_with("server=two tool=y"));
+    let r = h.answer(2, "tools/call");
+    assert!(timed_out(&r, 2), "{r}");
+    let pids = pids_in(&w.root.join("starts-one"));
+    assert_eq!(pids.len(), 2, "the probe and the start that hung");
+    assert!(wait_until(Duration::from_secs(5), || !alive(pids[1])), "the server that hung should be gone");
+
+    fs::remove_file(&hang).unwrap();
+    assert!(h.call_text(4, "one__x").ends_with("server=one tool=x"));
+    assert_eq!(w.starts_of("one"), 3);
+    h.close();
+}
+
+#[test]
+fn closing_the_hub_client_cancels_a_start_that_never_answers() {
+    let mut w = World::new("hub-start-cancel");
+    w.set_env("MCP_LAZY_START_TIMEOUT", "120");
+    let hang = w.root.join("hang");
+    w.servers(json!({"one": hanging(&w, "one", &hang)}));
+    let mut h = w.hub(&[]);
+    h.init();
+    fs::write(&hang, "").unwrap();
+    h.send(call(2, "one__x"));
+    assert!(wait_until(Duration::from_secs(10), || w.starts_of("one") == 2), "{}", w.log());
+    let pid = pids_in(&w.root.join("starts-one"))[1];
+    assert!(alive(pid), "the server is starting");
+
+    let client = hang_up(h);
+    assert!(wait_until(Duration::from_secs(10), || !alive(pid)), "{}", w.log());
+    assert!(exits(client), "the hub should end with its session");
+    assert!(sessions(&w).is_empty(), "the session is gone");
+    assert!(daemon_exits(&w), "the daemon should idle out\n{}", w.log());
+}
