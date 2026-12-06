@@ -134,7 +134,9 @@ entry), and the modification time and size of the executable and of every
 clients that speak different versions each keep their own entry. When any of these
 changes, the server is probed once (started, asked for its lists, stopped), and
 the entries for its old settings are removed. An open session whose server is not
-running sees the change within 30 seconds.
+running sees the change within 30 seconds. A server that fails to start is not probed again
+by these checks for 30 seconds, then 1, 2, 4 minutes and so on (at most 30); a new
+session, a call that needs the server, and `mcp-lazy warmup` try again at once.
 
 ## Install
 

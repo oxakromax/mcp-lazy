@@ -768,8 +768,9 @@ impl Hub {
     }
 
     /// Bring the servers in line with servers.json. Returns the list_changed
-    /// notifications the client should get.
-    fn sync(&self) -> Result<Vec<&'static str>, String> {
+    /// notifications the client should get. `periodic`: no client asked, so a
+    /// server that failed to start may be left alone for a while.
+    fn sync(&self, periodic: bool) -> Result<Vec<&'static str>, String> {
         let _one_at_a_time = lock(&self.sync_lock);
         let params = lock(&self.init_params).clone().ok_or("not initialized")?;
         let all = load_all(&self.d.paths)?;
@@ -870,7 +871,11 @@ impl Hub {
                 let d = Arc::clone(&self.d);
                 let params = params.clone();
                 thread::spawn(move || {
-                    let r = d.cache.load(&d.paths.cache_dir, &b.name, &spec, &params);
+                    let r = if periodic {
+                        d.cache.refresh(&d.paths.cache_dir, &b.name, &spec, &params, d.update_check)
+                    } else {
+                        d.cache.load(&d.paths.cache_dir, &b.name, &spec, &params).map(Some)
+                    };
                     (b, r)
                 })
             })
@@ -878,7 +883,8 @@ impl Hub {
         for h in loads {
             let Ok((b, r)) = h.join() else { continue };
             match r {
-                Ok(v) => lock(&b.st).cached = Some(v),
+                Ok(Some(v)) => lock(&b.st).cached = Some(v),
+                Ok(None) => {}
                 Err(e) => log!("hub: {}: {e}", b.name),
             }
         }
@@ -906,7 +912,7 @@ impl Hub {
 
     fn initialize(&self, id: Option<Value>, params: Value) {
         *lock(&self.init_params) = Some(params.clone());
-        if let Err(e) = self.sync() {
+        if let Err(e) = self.sync(false) {
             log!("hub: {e}");
             if let Some(id) = &id {
                 self.reply_error(id, -32603, &format!("mcp-lazy hub: {e}"));
@@ -1012,7 +1018,7 @@ or to stop it when you are done (stop).",
             }
             if last_check.elapsed() >= self.d.update_check && lock(&self.init_params).is_some() {
                 last_check = Instant::now();
-                match self.sync() {
+                match self.sync(true) {
                     Ok(notes) => {
                         for n in notes {
                             log!("hub: lists changed, sending {n}");

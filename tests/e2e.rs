@@ -2084,3 +2084,56 @@ fn warmup_counts_failed_servers_once_and_names_the_protocol() {
     assert!(text.contains("broken [2025-06-18]: ") && text.contains("broken [2025-03-26]: "), "{text}");
     assert!(text.contains("fine [2025-03-26]: 1 tools"), "{text}");
 }
+
+
+// ---------------------------------------------------------------------------
+// servers that fail to start
+
+fn broken(w: &World, name: &str) -> Value {
+    json!({
+        "command": FAKE,
+        "args": ["--crash", "You must specify a region."],
+        "env": {"FAKE_MCP_MARKER": w.root.join(format!("starts-{name}"))}
+    })
+}
+
+#[test]
+fn a_failing_server_is_not_relaunched_on_every_check() {
+    let w = World::new("backoff");
+    w.servers(json!({"bad": broken(&w, "bad")}));
+    let mut c = w.client("bad");
+    let r = c.request(1, "initialize", init_params());
+    assert!(r["error"]["message"].as_str().unwrap_or_default().contains("specify a region"), "{r}");
+    assert_eq!(w.starts_of("bad"), 1);
+    // A check a second for 8 s; waiting 1, 2, then 4 s between probes allows
+    // at most 3 more (without the wait: 8).
+    thread::sleep(Duration::from_secs(8));
+    let n = w.starts_of("bad");
+    assert!(n <= 5, "{n} starts\n{}", w.log());
+    // A new session tries again at once.
+    let mut d = w.client("bad");
+    let r = d.request(1, "initialize", init_params());
+    assert!(r.get("error").is_some(), "{r}");
+    assert!(w.starts_of("bad") > n);
+    c.close();
+    d.close();
+}
+
+#[test]
+fn the_hub_does_not_relaunch_a_failing_server_on_every_check() {
+    let w = World::new("hub-backoff");
+    w.servers(json!({"ok": w.named("ok", "one", false), "bad": broken(&w, "bad")}));
+    let mut h = w.hub(&[]);
+    h.init();
+    assert_eq!(h.tool_names(2), ["ok__one"]);
+    assert_eq!(w.starts_of("bad"), 1);
+    thread::sleep(Duration::from_secs(8));
+    let n = w.starts_of("bad");
+    assert!(n <= 5, "{n} starts\n{}", w.log());
+    let mut g = w.hub(&[]);
+    g.init();
+    assert!(w.starts_of("bad") > n);
+    assert_eq!(w.starts_of("ok"), 1);
+    h.close();
+    g.close();
+}

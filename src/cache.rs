@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// List methods answered from the cache, with the capability that enables them
 /// and the field holding their items.
@@ -27,6 +27,8 @@ pub const LIST_METHODS: [(&str, &str, &str); 4] = [
 const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_PAGES: usize = 100;
 const PROTOCOLS_FILE: &str = "protocols.json";
+/// Longest wait between periodic probes of a server that keeps failing.
+const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
 
 /// Server names become file names, so keep them plain.
 pub fn valid_name(name: &str) -> bool {
@@ -171,11 +173,29 @@ fn remove_stale(cache_dir: &Path, name: &str, keep: &Path) {
     }
 }
 
+/// The last failed probe of one cache entry.
+#[derive(Clone)]
+pub struct Failure {
+    pub at: Instant,
+    /// Failed probes in a row.
+    pub attempts: u32,
+}
+
+impl Failure {
+    /// How long periodic checks leave the entry alone: `base`, doubled for each
+    /// further failure, up to `MAX_BACKOFF`.
+    fn backoff(&self, base: Duration) -> Duration {
+        base.saturating_mul(1 << self.attempts.saturating_sub(1).min(16)).min(MAX_BACKOFF)
+    }
+}
+
 /// One lock per server name, so two sessions opening together probe once.
 #[derive(Default)]
 pub struct Cache {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     protocols: Mutex<HashSet<String>>,
+    /// Failed probes by cache entry, in memory only: a new daemon tries again.
+    failures: Mutex<HashMap<PathBuf, Failure>>,
 }
 
 /// Protocol versions clients have asked for, so `warmup` can fill the right cache entries.
@@ -199,7 +219,32 @@ impl Cache {
         }
     }
 
+    /// The cached answers, probing the server if there are none.
     pub fn load(&self, cache_dir: &Path, name: &str, spec: &Spec, init_params: &Value) -> Result<Value, String> {
+        self.load_after(cache_dir, name, spec, init_params, None).map(|v| v.unwrap_or_default())
+    }
+
+    /// `load` for periodic checks: after a failed probe, the entry is not probed
+    /// again for `base`, doubled after each further failure. `None` while waiting.
+    pub fn refresh(
+        &self,
+        cache_dir: &Path,
+        name: &str,
+        spec: &Spec,
+        init_params: &Value,
+        base: Duration,
+    ) -> Result<Option<Value>, String> {
+        self.load_after(cache_dir, name, spec, init_params, Some(base))
+    }
+
+    fn load_after(
+        &self,
+        cache_dir: &Path,
+        name: &str,
+        spec: &Spec,
+        init_params: &Value,
+        backoff: Option<Duration>,
+    ) -> Result<Option<Value>, String> {
         let protocol = init_params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
         let path = file_for(cache_dir, name, spec, protocol);
         self.remember_protocol(cache_dir, protocol);
@@ -213,9 +258,27 @@ impl Cache {
             && v.get("initialize").is_some()
             && v.get("lists").is_some()
         {
-            return Ok(v);
+            self.failures.lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
+            return Ok(Some(v));
         }
-        let data = probe(name, spec, init_params)?;
+        if let Some(base) = backoff
+            && let Some(f) = self.failures.lock().unwrap_or_else(|p| p.into_inner()).get(&path)
+            && f.at.elapsed() < f.backoff(base)
+        {
+            return Ok(None);
+        }
+        let data = match probe(name, spec, init_params) {
+            Ok(d) => {
+                self.failures.lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
+                d
+            }
+            Err(e) => {
+                let mut failures = self.failures.lock().unwrap_or_else(|p| p.into_inner());
+                let attempts = failures.get(&path).map_or(0, |f| f.attempts) + 1;
+                failures.insert(path, Failure { at: Instant::now(), attempts });
+                return Err(e);
+            }
+        };
         fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
         write_atomic(&path, &data)?;
         remove_stale(cache_dir, name, &path);
@@ -224,14 +287,15 @@ impl Cache {
             .map(|l| l.values().filter_map(|v| v.as_object()?.values().next()?.as_array().map(Vec::len)).sum())
             .unwrap_or(0);
         log!("{name}: cached {n} list entries");
-        Ok(data)
+        Ok(Some(data))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{remove_stale, valid_name};
+    use super::{Failure, remove_stale, valid_name};
     use std::fs;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn names() {
@@ -265,5 +329,11 @@ mod tests {
         let left: Vec<bool> = files.iter().map(|f| dir.join(f).exists()).collect();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(left, [true, true, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_a_cap() {
+        let wait = |attempts| Failure { at: Instant::now(), attempts }.backoff(Duration::from_secs(30)).as_secs();
+        assert_eq!([wait(1), wait(2), wait(3), wait(7), wait(40)], [30, 60, 120, 1800, 1800]);
     }
 }

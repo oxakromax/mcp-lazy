@@ -420,8 +420,17 @@ impl Session {
         self.d.cache.load(&self.d.paths.cache_dir, &self.name, &spec, &params)
     }
 
+    /// `current` for periodic checks, which leave a server that failed to start
+    /// alone for a while. `None` while waiting.
+    fn refresh(&self) -> Result<Option<Value>, String> {
+        let params = lock(&self.init_params).clone().ok_or("not initialized")?;
+        let spec = lock(&self.spec).clone();
+        self.d.cache.refresh(&self.d.paths.cache_dir, &self.name, &spec, &params, self.d.update_check)
+    }
+
     /// Re-read servers.json and the cache key; tell the client about lists that changed.
-    fn check_update(&self) {
+    /// `periodic`: no client asked, so a failed server may be left alone (see `refresh`).
+    fn check_update(&self, periodic: bool) {
         if lock(&self.init_params).is_none() {
             return;
         }
@@ -442,8 +451,10 @@ impl Session {
                 Err(e) => log!("{}: keeping the previous settings ({e})", self.name),
             }
         }
-        let now = match self.current() {
-            Ok(c) => c,
+        let now = if periodic { self.refresh() } else { self.current().map(Some) };
+        let now = match now {
+            Ok(Some(c)) => c,
+            Ok(None) => return,
             Err(e) => {
                 log!("{}: update check failed: {e}", self.name);
                 return;
@@ -610,7 +621,7 @@ impl Session {
             }
             if last_update_check.elapsed() >= self.d.update_check && self.may_update() {
                 last_update_check = Instant::now();
-                self.check_update();
+                self.check_update(true);
             }
         }
     }
@@ -742,7 +753,7 @@ impl Session {
                 continue;
             }
             // Pick up an update before starting, so the client hears about new tools.
-            self.check_update();
+            self.check_update(false);
             if self.is_shared() {
                 if let Err(e) = self.shared_send(msg) {
                     log!("{}: {e}", self.name);
