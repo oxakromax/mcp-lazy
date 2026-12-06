@@ -22,11 +22,12 @@ const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
 
 fn start_daemon(paths: &Paths) -> Result<(), String> {
     let exe = env::current_exe().map_err(|e| format!("cannot find my own executable: {e}"))?;
-    fs::create_dir_all(&paths.cache_dir).map_err(|e| e.to_string())?;
+    crate::paths::private_dir(&paths.cache_dir).map_err(|e| e.to_string())?;
     if fs::metadata(&paths.log).map(|m| m.len() > LOG_ROTATE_BYTES).unwrap_or(false) {
         let _ = fs::rename(&paths.log, paths.log.with_extension("log.1"));
     }
-    let log = OpenOptions::new().create(true).append(true).open(&paths.log).map_err(|e| e.to_string())?;
+    let log = crate::paths::open_private(&paths.log, OpenOptions::new().create(true).append(true))
+        .map_err(|e| e.to_string())?;
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     cmd.arg("daemon").stdin(Stdio::null()).stdout(log).stderr(log2);

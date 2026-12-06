@@ -1034,13 +1034,9 @@ pub fn run() -> Result<(), String> {
     }
     // Also when it was there already: another user may have made it first.
     crate::paths::check_private_dir(&runtime).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&paths.cache_dir).map_err(|e| e.to_string())?;
+    crate::paths::private_dir(&paths.cache_dir).map_err(|e| e.to_string())?;
 
-    let lockfile = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&paths.lock)
+    let lockfile = crate::paths::open_private(&paths.lock, OpenOptions::new().create(true).truncate(false).write(true))
         .map_err(|e| format!("{}: {e}", paths.lock.display()))?;
     match lockfile.try_lock() {
         Ok(()) => {}

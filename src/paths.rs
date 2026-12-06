@@ -8,7 +8,6 @@
 
 use crate::sha256;
 use std::env;
-#[cfg(unix)]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -158,6 +157,37 @@ pub fn check_own_file(path: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// Create `dir` if needed and make it readable only by this user: the cache holds
+/// server output and tool lists. An existing one is tightened.
+pub fn private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            // Best effort: some file systems refuse modes, and the files inside are 0600 anyway.
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+/// Open `path` with `opts`, creating it readable only by this user (0600), and
+/// tighten a file made earlier with looser permissions.
+pub fn open_private(path: &Path, opts: &mut fs::OpenOptions) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(opts, 0o600);
+    let f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if f.metadata().is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(f)
 }
 
 #[cfg(test)]

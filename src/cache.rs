@@ -138,7 +138,9 @@ fn probe(name: &str, spec: &Spec, init_params: &Value) -> Result<Value, String> 
 
 fn write_atomic(path: &Path, data: &Value) -> Result<(), String> {
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec(data).unwrap_or_default()).map_err(|e| e.to_string())?;
+    crate::paths::open_private(&tmp, fs::OpenOptions::new().write(true).create(true).truncate(true))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &serde_json::to_vec(data).unwrap_or_default()))
+        .map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
@@ -215,7 +217,7 @@ impl Cache {
         let mut all = known_protocols(cache_dir);
         if !all.iter().any(|p| p == protocol) {
             all.push(protocol.to_string());
-            let _ = fs::create_dir_all(cache_dir);
+            let _ = crate::paths::private_dir(cache_dir);
             let _ = write_atomic(&cache_dir.join(PROTOCOLS_FILE), &json!(all));
         }
     }
@@ -287,7 +289,7 @@ impl Cache {
                 return Err(e);
             }
         };
-        fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
+        crate::paths::private_dir(cache_dir).map_err(|e| e.to_string())?;
         write_atomic(&path, &data)?;
         remove_stale(cache_dir, name, &path);
         let n: usize = data["lists"]

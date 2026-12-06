@@ -439,8 +439,10 @@ fn stamp_file(paths: &Paths) -> PathBuf {
 }
 
 fn record_check(paths: &Paths, latest: &str) -> std::io::Result<()> {
-    fs::create_dir_all(&paths.cache_dir)?;
-    fs::write(stamp_file(paths), json!({"checked": now_secs(), "latest": latest}).to_string())
+    crate::paths::private_dir(&paths.cache_dir)?;
+    let mut f =
+        crate::paths::open_private(&stamp_file(paths), fs::OpenOptions::new().write(true).create(true).truncate(true))?;
+    f.write_all(json!({"checked": now_secs(), "latest": latest}).to_string().as_bytes())
 }
 
 fn flag(name: &str) -> bool {
@@ -449,7 +451,7 @@ fn flag(name: &str) -> bool {
 
 fn note(paths: &Paths, msg: &str) {
     eprintln!("mcp-lazy: {msg}");
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&paths.log) {
+    if let Ok(mut f) = crate::paths::open_private(&paths.log, fs::OpenOptions::new().create(true).append(true)) {
         let _ = writeln!(f, "{} {msg}", now_utc());
     }
 }
@@ -476,13 +478,11 @@ pub fn check_in_background(paths: &Paths) {
     }
     thread::spawn(move || {
         let Ok(paths) = Paths::new() else { return };
-        let _ = fs::create_dir_all(&paths.cache_dir);
-        let Ok(lockfile) = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(paths.cache_dir.join("update-check.lock"))
-        else {
+        let _ = crate::paths::private_dir(&paths.cache_dir);
+        let Ok(lockfile) = crate::paths::open_private(
+            &paths.cache_dir.join("update-check.lock"),
+            fs::OpenOptions::new().create(true).truncate(false).write(true),
+        ) else {
             return;
         };
         if lockfile.try_lock().is_err() || !due(&paths) {

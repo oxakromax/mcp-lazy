@@ -2174,6 +2174,12 @@ fn status_shows_a_server_that_failed_to_start() {
     h.close();
 }
 
+#[cfg(unix)]
+fn mode_of(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::symlink_metadata(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).permissions().mode() & 0o7777
+}
+
 /// `mcp-lazy ARGS` must fail, saying what is wrong with `dir` and what to do.
 #[cfg(unix)]
 fn refused(w: &World, args: &[&str], dir: &Path, why: &str) {
@@ -2247,4 +2253,53 @@ fn a_symlinked_runtime_dir_is_refused() {
     refused(&w, &["daemon"], &link, "is a symbolic link");
     refused(&w, &["status"], &link, "is a symbolic link");
     assert!(!w.root.join("run/mcp-lazy.sock").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_fallback_runtime_dir_is_created_private() {
+    let w = World::new("run-fallback");
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    let tmp = w.root.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    let mut cmd = w.command("fake");
+    cmd.env_remove("XDG_RUNTIME_DIR").env("TMPDIR", &tmp).env("USER", "someone");
+    let mut c = w.spawn(cmd);
+    c.init();
+    let run = tmp.join("mcp-lazy-someone");
+    assert_eq!(mode_of(&run), 0o700);
+    assert_eq!(mode_of(&run.join("mcp-lazy.sock")) & 0o077, 0);
+    assert_eq!(mode_of(&run.join("mcp-lazy.lock")), 0o600);
+    c.close();
+    assert!(wait_until(Duration::from_secs(10), || !run.join("mcp-lazy.sock").exists()));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_cache_and_the_daemon_log_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new("private-files");
+    w.servers(json!({"fake": w.fake(json!({}))}));
+    // Left by an older version with the umask's permissions: tightened.
+    let dir = w.root.join("cache/mcp-lazy");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(dir.join("daemon.log"), "").unwrap();
+    fs::set_permissions(dir.join("daemon.log"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut c = w.client("fake");
+    c.init();
+    assert_eq!(c.tool_names(2), ["echo", "sleep"]);
+    c.close();
+    assert_eq!(mode_of(&dir), 0o700);
+    let mut names = Vec::new();
+    for e in fs::read_dir(&dir).unwrap() {
+        let e = e.unwrap();
+        assert_eq!(mode_of(&e.path()), 0o600, "{}", e.path().display());
+        names.push(e.file_name().to_string_lossy().into_owned());
+    }
+    for want in ["daemon.log", "protocols.json"] {
+        assert!(names.iter().any(|n| n == want), "{names:?}");
+    }
+    assert!(names.iter().any(|n| n.starts_with("fake-") && n.ends_with(".json")), "{names:?}");
 }

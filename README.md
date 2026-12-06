@@ -703,6 +703,9 @@ Everything runs as your user, and only your user can talk to the daemon:
   nothing. That stops another user who created `/tmp/mcp-lazy-$USER` first from
   putting their own socket in its place. Remove such a directory, or set
   `XDG_RUNTIME_DIR` to one of your own.
+- **Files:** the cache directory (`~/.cache/mcp-lazy`) is made `0700`, and the
+  cache files and `daemon.log`, which hold tool lists and the servers' stderr,
+  `0600`, including those left by older versions.
 - **Windows:** the daemon listens on `127.0.0.1` on a port the system picks and
   writes `PORT TOKEN` to `%LOCALAPPDATA%\mcp-lazy\run\mcp-lazy.endpoint`
   (`mcp-lazy-HASH.endpoint` for another `servers.json`), a folder only you (and
