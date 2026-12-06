@@ -567,6 +567,9 @@ under `mcpServers`; VS Code: the same under `servers`, with `"type": "stdio"`.)
   removed server that is answering a call finishes it first.
 - Lists are returned whole (no pagination). While a server runs, its part of a
   list is asked from it, so servers whose tools change at run time stay correct.
+  The running servers are asked all at once; one busy with a long call holds up
+  only that list, for at most 30 seconds, after which its cached part is used.
+  Other requests keep being answered meanwhile.
 - Requests a server sends to the client (sampling, roots, elicitation) get a hub
   id, so two servers cannot clash, and the answer goes back to the right server.
 

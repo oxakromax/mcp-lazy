@@ -2359,3 +2359,63 @@ fn the_daemon_survives_a_log_that_cannot_be_written() {
     c.close();
     let _ = daemon.wait();
 }
+
+/// `tools/call TOOL {"ms": ms}` without waiting for the answer.
+fn start_sleep(c: &mut Client, id: u64, tool: &str, ms: u64) {
+    c.send(
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": {"ms": ms}}}),
+    );
+}
+
+fn names_in(list: &Value) -> Vec<String> {
+    let tools = list["result"]["tools"].as_array().unwrap_or_else(|| panic!("{list}"));
+    tools.iter().map(|t| t["name"].as_str().unwrap().to_string()).filter(|t| t != "mcp_lazy_lifetime").collect()
+}
+
+#[test]
+fn a_hub_list_waiting_for_a_busy_server_does_not_hold_up_the_session() {
+    let w = World::new("hub-busy-list");
+    w.servers(json!({"a": w.named("a", "sleep", false), "b": w.named("b", "two", false)}));
+    let mut c = w.hub(&[]);
+    c.init();
+    // Both servers up, then a busy with a call during which it reads nothing else.
+    c.call_text(2, "a__sleep");
+    c.call_text(3, "b__two");
+    start_sleep(&mut c, 4, "a__sleep", 5000);
+    thread::sleep(Duration::from_millis(300));
+    let sent = Instant::now();
+    c.send(json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}}));
+    let ping = c.request(6, "ping", json!({}));
+    assert_eq!(ping["result"], json!({}), "{ping}");
+    assert!(sent.elapsed() < Duration::from_secs(2), "ping took {:?}", sent.elapsed());
+    let two = c.call_text(7, "b__two");
+    assert!(two.contains("server=b tool=two"), "{two}");
+    assert!(sent.elapsed() < Duration::from_secs(3), "b's call took {:?}", sent.elapsed());
+    assert!(!c.notes.iter().any(|m| m["id"] == 5), "the list waits for a");
+    // The list comes once a is free again, from a itself, and has every server.
+    let list = c.answer(5, "tools/list");
+    assert!(c.notes.iter().any(|m| m["id"] == 4), "a's call ended first");
+    assert_eq!(names_in(&list), ["a__sleep", "b__two"]);
+    c.close();
+}
+
+#[test]
+fn a_hub_list_waits_for_busy_servers_all_at_once() {
+    let mut w = World::new("hub-busy-two");
+    w.set_env("MCP_LAZY_HUB_LIST_TIMEOUT_MS", "2000");
+    w.servers(json!({"a": w.named("a", "sleep", false), "b": w.named("b", "sleep", false)}));
+    let mut c = w.hub(&[]);
+    c.init();
+    c.call_text(2, "a__sleep");
+    c.call_text(3, "b__sleep");
+    start_sleep(&mut c, 4, "a__sleep", 8000);
+    start_sleep(&mut c, 5, "b__sleep", 8000);
+    thread::sleep(Duration::from_millis(300));
+    // Neither answers in time: one deadline for both, then their cached lists.
+    let sent = Instant::now();
+    let list = c.request(6, "tools/list", json!({}));
+    let took = sent.elapsed();
+    assert!(took >= Duration::from_millis(1900) && took < Duration::from_millis(3500), "the list took {took:?}");
+    assert_eq!(names_in(&list), ["a__sleep", "b__sleep"]);
+    c.close();
+}

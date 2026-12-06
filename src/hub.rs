@@ -47,6 +47,15 @@ const INTERNAL: &str = "mcp-lazy-hub-int-";
 const FORWARDED: &str = "mcp-lazy-hub-req-";
 const INTERNAL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a merged list waits for the running servers, all of them together.
+fn list_timeout() -> Duration {
+    #[cfg(feature = "test-support")]
+    if let Some(ms) = std::env::var("MCP_LAZY_HUB_LIST_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()) {
+        return Duration::from_millis(ms);
+    }
+    INTERNAL_TIMEOUT
+}
+
 const INTRO: &str = "This MCP server (mcp-lazy hub) combines several MCP servers. \
 Every tool and prompt name starts with the name of the server it belongs to and two underscores: \
 `files__read` is the `read` tool of the `files` server. Every resource URI starts with \
@@ -341,6 +350,8 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, cwd: Option<String>, reader: BufRea
     for b in all {
         // A server that is still starting has nobody left to start for.
         b.abort.cancel();
+        // Lists still waiting for this server stop waiting.
+        lock(&b.internal).clear();
         drop(lock(&b.link).take());
         let live = lock(&b.st).live.take();
         if let Some(l) = live {
@@ -709,8 +720,11 @@ impl Hub {
         }
     }
 
-    /// Ask a running server something on the hub's own account.
-    fn internal(&self, b: &Backend, method: &str, params: Value) -> Option<Value> {
+    /// Ask a running server something on the hub's own account, waiting until `deadline`.
+    fn internal(&self, b: &Backend, method: &str, params: Value, deadline: Instant) -> Option<Value> {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let id = self.new_id(INTERNAL);
         let key = id_key(&Value::String(id.clone()));
         let (tx, rx) = mpsc::channel();
@@ -728,14 +742,15 @@ impl Hub {
                 None => false,
             }
         };
-        let answer = if sent { rx.recv_timeout(INTERNAL_TIMEOUT).ok() } else { None };
+        // Disconnected (the session ended, see `serve`) also ends the wait.
+        let answer = if sent { rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok() } else { None };
         lock(&b.internal).remove(&key);
         answer?.get("result").cloned()
     }
 
     /// One server's items for a list method: from the running server if there
     /// is one (its list may have changed), else from the cache.
-    fn items(&self, b: &Backend, method: &str, field: &str) -> Vec<Value> {
+    fn items(&self, b: &Backend, method: &str, field: &str, deadline: Instant) -> Vec<Value> {
         let lists = b.lists();
         let Some(cached) = lists.get(method) else { return Vec::new() };
         if b.is_live() {
@@ -744,7 +759,7 @@ impl Hub {
             let mut ok = false;
             for _ in 0..100 {
                 let params = cursor.as_ref().map_or_else(|| json!({}), |c| json!({ "cursor": c }));
-                let Some(r) = self.internal(b, method, params) else { break };
+                let Some(r) = self.internal(b, method, params, deadline) else { break };
                 items.extend(r.get(field).and_then(Value::as_array).cloned().unwrap_or_default());
                 cursor = r.get("nextCursor").filter(|c| !c.is_null()).cloned();
                 if cursor.is_none() {
@@ -761,9 +776,16 @@ impl Hub {
 
     fn merged(&self, method: &str) -> Value {
         let field = LIST_METHODS.iter().find(|(m, _, _)| *m == method).map(|(_, _, f)| *f).unwrap_or("tools");
+        let deadline = Instant::now() + list_timeout();
+        let active = self.active();
+        // Every server at once, under one deadline: a busy one does not hold up the others.
+        let lists: Vec<Vec<Value>> = thread::scope(|s| {
+            let asks: Vec<_> = active.iter().map(|b| s.spawn(move || self.items(b, method, field, deadline))).collect();
+            asks.into_iter().map(|a| a.join().unwrap_or_default()).collect()
+        });
         let mut all = Vec::new();
-        for b in self.active() {
-            all.extend(self.items(&b, method, field).into_iter().map(|i| prefix_item(&b.prefix, method, i)));
+        for (b, items) in active.iter().zip(lists) {
+            all.extend(items.into_iter().map(|i| prefix_item(&b.prefix, method, i)));
         }
         if method == "tools/list" {
             let servers = self.lifetime_servers();
@@ -1097,7 +1119,9 @@ or to stop it when you are done (stop).",
                 if msg.pointer("/params/cursor").is_some_and(|c| !c.is_null()) {
                     self.reply_error(&id, -32602, "Invalid cursor: the hub returns whole lists");
                 } else {
-                    self.reply(&id, self.merged(&method));
+                    // Running servers may take a while to answer: keep reading the client meanwhile.
+                    let hub = Arc::clone(self);
+                    thread::spawn(move || hub.reply(&id, hub.merged(&method)));
                 }
                 continue;
             }
