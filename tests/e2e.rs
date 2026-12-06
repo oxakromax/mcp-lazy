@@ -2419,3 +2419,29 @@ fn a_hub_list_waits_for_busy_servers_all_at_once() {
     assert_eq!(names_in(&list), ["a__sleep", "b__sleep"]);
     c.close();
 }
+
+#[test]
+fn paginated_tools_list_holds_the_lifetime_tool_once() {
+    let w = World::new("paged");
+    w.servers(json!({"fake": w.fake(json!({"args": ["--tools", "echo,sleep", "--paged"]}))}));
+    let mut c = w.client("fake");
+    c.init();
+    // Not started yet: the cached list (all pages merged) has it once.
+    let names = c.all_tool_names(2);
+    assert_eq!(names.iter().filter(|n| *n == "mcp_lazy_lifetime").count(), 1, "{names:?}");
+    assert!(c.call_text(3, "echo").contains("tool=echo"));
+    // Running: follow the server's pages.
+    let mut names = Vec::new();
+    let mut params = json!({});
+    for id in 10..14 {
+        let r = c.request(id, "tools/list", params);
+        names.extend(r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()));
+        match r["result"].get("nextCursor").filter(|n| !n.is_null()) {
+            Some(n) => params = json!({"cursor": n}),
+            None => break,
+        }
+    }
+    assert_eq!(names.iter().filter(|n| *n == "mcp_lazy_lifetime").count(), 1, "{names:?}");
+    assert!(names.contains(&"echo".to_string()) && names.contains(&"sleep".to_string()), "{names:?}");
+    c.close();
+}

@@ -337,9 +337,11 @@ impl Session {
         true
     }
 
-    /// A tools/list answer with the lifetime tool added.
+    /// A tools/list answer with the lifetime tool added (to the last page only, so a
+    /// paginated listing holds it once).
     fn with_lifetime_tool(&self, mut list: Value) -> Value {
-        if self.lifetime_tool() {
+        let more = list.get("nextCursor").is_some_and(|c| !c.is_null());
+        if self.lifetime_tool() && !more {
             if !list.get("tools").is_some_and(Value::is_array) {
                 list["tools"] = json!([]);
             }

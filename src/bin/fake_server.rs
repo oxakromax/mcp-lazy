@@ -13,6 +13,7 @@
 //! `exit` ends the process without answering.
 //! `resources/subscribe` and `resources/unsubscribe` are appended to the file
 //! named by FAKE_MCP_LOG as `<pid> <method> <uri>`.
+//! `--paged` lists the tools in two pages.
 //! `--extras` adds a `greet` prompt, the resource `fake://N/doc` and the
 //! template `fake://N/item/{id}`. `--crash MSG` writes MSG to stderr and exits.
 //! `--spam N,LEN` writes N stderr lines of LEN bytes at start.
@@ -120,9 +121,25 @@ fn main() {
                 }
                 json!({})
             }
-            "tools/list" => json!({"tools": tools.iter().map(|t| json!({
-                "name": t, "description": "test tool", "inputSchema": {"type": "object"}
-            })).collect::<Vec<_>>()}),
+            "tools/list" => {
+                // `--paged`: the first tool alone, then the rest behind `nextCursor`.
+                let second = msg.pointer("/params/cursor").is_some();
+                let at = if args.iter().any(|a| a == "--paged") { 1.min(tools.len()) } else { 0 };
+                let page = if second {
+                    &tools[at..]
+                } else if at > 0 {
+                    &tools[..at]
+                } else {
+                    &tools[..]
+                };
+                let mut r = json!({"tools": page.iter().map(|t| json!({
+                    "name": t, "description": "test tool", "inputSchema": {"type": "object"}
+                })).collect::<Vec<_>>()});
+                if at > 0 && !second {
+                    r["nextCursor"] = json!("page2");
+                }
+                r
+            }
             "tools/call" => {
                 let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
                 if name == "ask" {
