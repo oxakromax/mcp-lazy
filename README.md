@@ -310,7 +310,10 @@ servers under `mcpServers` with `command`, `args` and `env` (Claude Desktop's
 `--only a,b` and `--except a,b` pick servers. Remote (http/sse) and disabled
 servers are left alone, and so are the client's own per-server settings (Gemini's
 `trust` and `timeout`, opencode's `enabled`, `disabledTools`, `autoApprove`, ...).
-Gemini's `$VAR` and the editors' `${env:VAR}` become `${VAR}`. An editor entry that
+Gemini's `$VAR`, the editors' `${env:VAR}` and opencode's `{env:VAR}` become `${VAR}`
+(opencode's `{file:path}` already means the same; a literal `${` in an opencode entry
+is written `$${`, since opencode does not expand it; an opencode entry with `${env:`,
+which opencode reads as a `$` before the variable, is skipped and says why). An editor entry that
 uses a variable only the editor can fill in (`${input:...}`, `${workspaceFolder}`,
 `${userHome}`) or an `envFile` is skipped and says why. A file with comments or
 trailing commas is not touched: mcp-lazy would lose them when it rewrites it. A

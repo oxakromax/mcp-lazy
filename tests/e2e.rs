@@ -2624,3 +2624,48 @@ fn import_refuses_a_dangling_or_looping_symlink() {
         fs::read_dir(&w.root).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".bak-mcp-lazy"))
     );
 }
+
+
+#[test]
+fn import_from_opencode_translates_env_references() {
+    let mut w = World::new("opencode-env");
+    w.set_env("GH_TOKEN", "tok-123");
+    w.servers(json!({}));
+    let opencode = w.root.join("opencode-env.json");
+    let secret = w.root.join("secret");
+    fs::write(&secret, "from-file\n").unwrap();
+    fs::write(
+        &opencode,
+        json!({"mcp": {
+            "gh": {"type": "local", "enabled": true,
+                "command": [FAKE, "--tools", "env,argv", "--token", "{env:GH_TOKEN}", "--lit", "${NOT_A_VAR}"],
+                "environment": {"TOKEN_COPY": "{env:GH_TOKEN}", "MIXED": format!("pre-{{env:GH_TOKEN}}-{{file:{}}}", secret.display())}},
+            "bad": {"type": "local", "command": [FAKE, "${env:GH_TOKEN}"]}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let out =
+        w.command_with(&["import", "opencode", "--write", "--file", opencode.to_str().unwrap()]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("move  gh") && text.contains("skip  bad"), "{text}");
+    let spec = read(&w.root.join("config/mcp-lazy/servers.json"))["gh"].clone();
+    assert_eq!(spec["args"], json!(["--tools", "env,argv", "--token", "${GH_TOKEN}", "--lit", "$${NOT_A_VAR}"]));
+    assert_eq!(
+        spec["env"],
+        json!({"TOKEN_COPY": "${GH_TOKEN}", "MIXED": format!("pre-${{GH_TOKEN}}-{{file:{}}}", secret.display())})
+    );
+    assert_eq!(read(&opencode)["mcp"]["bad"]["command"][1], "${env:GH_TOKEN}", "left alone");
+
+    // The server really receives the value, and the literal `${` arrives as written.
+    let mut c = w.client("gh");
+    c.init();
+    let r = c.request(2, "tools/call", json!({"name": "env", "arguments": {"name": "TOKEN_COPY"}}));
+    assert_eq!(r["result"]["content"][0]["text"], "env TOKEN_COPY=tok-123", "{r}");
+    let r = c.request(4, "tools/call", json!({"name": "env", "arguments": {"name": "MIXED"}}));
+    assert_eq!(r["result"]["content"][0]["text"], "env MIXED=pre-tok-123-from-file", "{r}");
+    let r = c.request(3, "tools/call", json!({"name": "argv", "arguments": {}}));
+    let argv = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(argv.contains(r#""--token","tok-123","--lit","${NOT_A_VAR}""#), "{argv}");
+    c.close();
+}

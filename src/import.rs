@@ -160,6 +160,36 @@ fn braces(s: &str) -> String {
     out
 }
 
+/// opencode's `{env:NAME}` becomes `${NAME}`. opencode takes `${` literally, which mcp-lazy
+/// would expand, so it is escaped (`$${`). `{file:path}` means the same in both.
+fn opencode_vars(s: &str) -> String {
+    let s = s.replace("${", "$${");
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find("{env:") {
+        let after = &rest[i + 5..];
+        match after.split_once('}') {
+            Some((name, tail)) if is_var_name(name) => {
+                out.push_str(&rest[..i]);
+                out.push_str("${");
+                out.push_str(name);
+                out.push('}');
+                rest = tail;
+            }
+            _ => {
+                out.push_str(&rest[..i + 5]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_var_name(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !s.as_bytes()[0].is_ascii_digit()
+}
+
 /// `${env:NAME}` (Cursor, VS Code, Windsurf) becomes mcp-lazy's `${NAME}`.
 fn env_braces(s: &str) -> String {
     s.replace("${env:", "${")
@@ -232,7 +262,19 @@ fn read_entry(client: Client, entry: &Value) -> Result<Found, String> {
             let (first, rest) = cmd.split_first().ok_or("empty `command`")?;
             let command = first.as_str().ok_or("`command` must hold strings")?;
             let env = obj.get("environment").or_else(|| obj.get("env"));
-            Ok(Found { command: command.into(), args: rest.to_vec(), env: env_map(env, &same), cwd: None })
+            let texts = cmd.iter().chain(env.and_then(Value::as_object).into_iter().flat_map(Map::values));
+            if texts.filter_map(Value::as_str).any(|t| t.contains("${env:")) {
+                return Err("has `${env:...}`, which opencode reads as a `$` before the variable; mcp-lazy cannot \
+                            express that"
+                    .into());
+            }
+            let args = rest.iter().map(|x| x.as_str().map(|s| json!(opencode_vars(s))).unwrap_or_else(|| x.clone()));
+            Ok(Found {
+                command: opencode_vars(command),
+                args: args.collect(),
+                env: env_map(env, &opencode_vars),
+                cwd: None,
+            })
         }
         Client::Cursor | Client::Vscode | Client::Antigravity | Client::Windsurf => {
             let kind = obj.get("type").and_then(Value::as_str).unwrap_or("stdio");
@@ -700,6 +742,35 @@ mod tests {
         assert_eq!(braces("Bearer $A_B and ${C}"), "Bearer ${A_B} and ${C}");
         assert_eq!(braces("cost $5 or $"), "cost $5 or $");
         assert_eq!(braces("ñ$X"), "ñ${X}");
+    }
+
+    #[test]
+    fn opencode_env_references_get_braces() {
+        assert_eq!(opencode_vars("{env:GH_TOKEN}"), "${GH_TOKEN}");
+        assert_eq!(opencode_vars("Bearer {env:A}/{env:B_2}"), "Bearer ${A}/${B_2}");
+        assert_eq!(opencode_vars("{file:~/.secret} and {{env:A}"), "{file:~/.secret} and {${A}");
+        assert_eq!(opencode_vars("plain"), "plain");
+        // Not a variable name: left as written.
+        assert_eq!(opencode_vars("{env:} {env:1A} {env:A B} {env:A"), "{env:} {env:1A} {env:A B} {env:A");
+        // opencode keeps `${` literally; mcp-lazy would expand it.
+        assert_eq!(opencode_vars("${HOME} x"), "$${HOME} x");
+        assert_eq!(opencode_vars("$${X}"), "$$${X}");
+
+        let ok = read_entry(
+            Client::Opencode,
+            &json!({"command": ["s", "{env:T}", "--n", 3, "${LIT}"], "environment": {"K": "{env:T}", "N": 1}}),
+        )
+        .unwrap();
+        assert_eq!(ok.args, [json!("${T}"), json!("--n"), json!(3), json!("$${LIT}")]);
+        assert_eq!((ok.env["K"].clone(), ok.env["N"].clone()), (json!("${T}"), json!(1)));
+        let ok = read_entry(Client::Opencode, &json!({"command": ["{env:BIN}"], "env": {"K": "{env:T}"}})).unwrap();
+        assert_eq!((ok.command.as_str(), ok.env["K"].clone()), ("${BIN}", json!("${T}")));
+        // `$` right before `{env:`: no way to say that in mcp-lazy's syntax, so the entry is skipped.
+        for entry in
+            [json!({"command": ["s", "${env:T}"]}), json!({"command": ["s"], "environment": {"K": "a${env:T}"}})]
+        {
+            assert!(read_entry(Client::Opencode, &entry).err().unwrap().contains("${env:"), "{entry}");
+        }
     }
 
     #[test]

@@ -13,7 +13,8 @@
 //! `exit` ends the process without answering.
 //! `resources/subscribe` and `resources/unsubscribe` are appended to the file
 //! named by FAKE_MCP_LOG as `<pid> <method> <uri>`.
-//! `--paged` lists the tools in two pages; the tool `argv` answers its own arguments.
+//! `--paged` lists the tools in two pages.
+//! Tool `env` (argument `name`) answers `env NAME=value` and `argv` the server's arguments.
 //! `--extras` adds a `greet` prompt, the resource `fake://N/doc` and the
 //! template `fake://N/item/{id}`. `--crash MSG` writes MSG to stderr and exits.
 //! `--spam N,LEN` writes N stderr lines of LEN bytes at start.
@@ -140,6 +141,16 @@ fn main() {
                 }
                 r
             }
+            // `env` answers the value of the variable `name` the server runs with, `argv` its arguments.
+            "tools/call" if matches!(msg.pointer("/params/name").and_then(Value::as_str), Some("env" | "argv")) => {
+                let text = if msg.pointer("/params/name") == Some(&json!("env")) {
+                    let var = msg.pointer("/params/arguments/name").and_then(Value::as_str).unwrap_or("");
+                    format!("env {var}={}", env::var(var).unwrap_or_else(|_| "<unset>".into()))
+                } else {
+                    format!("argv {}", json!(&args[1..]))
+                };
+                json!({"content": [{"type": "text", "text": text}]})
+            }
             "tools/call" => {
                 let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
                 if name == "ask" {
@@ -210,10 +221,7 @@ fn main() {
                     let ms = msg.pointer("/params/arguments/ms").and_then(Value::as_u64).unwrap_or(0);
                     thread::sleep(Duration::from_millis(ms));
                 }
-                let mut text = format!("pid={} server={label} tool={name}", std::process::id());
-                if name == "argv" {
-                    text = format!("{args:?}"); // what the server was started with
-                }
+                let text = format!("pid={} server={label} tool={name}", std::process::id());
                 let mut content = vec![json!({"type": "text", "text": text})];
                 if name == "link" {
                     content.push(json!({"type": "resource_link", "uri": doc, "name": "doc"}));
