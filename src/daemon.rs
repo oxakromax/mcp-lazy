@@ -5,7 +5,8 @@
 //!     `resources/templates/list` are answered from the cache;
 //!   * `ping` is answered here; notifications are dropped.
 //!
-//! The first other request starts the connection's own real server, repeats the
+//! The first other request starts the connection's own real server (or, with
+//! `"shared": true`, attaches it to the one shared server: see `shared.rs`), repeats the
 //! client's `initialize` to it, and from then on bytes pass through unchanged.
 //! After `idle_timeout` with no traffic and no request in flight the real
 //! server is stopped; the next request starts it again.
@@ -22,6 +23,7 @@ use crate::lifetime::{self, Action};
 use crate::log::log;
 use crate::paths::Paths;
 use crate::server::{self, Server, Spec, encode};
+use crate::shared::{Link, Pool, Sink};
 use crate::transport::{self, Listener, Pending, Stream};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -109,6 +111,8 @@ pub(crate) struct Daemon {
     /// Every open connection, for `mcp-lazy status`, `keep` and `stop`.
     sessions: Mutex<BTreeMap<u64, Weak<dyn Control>>>,
     next_session: AtomicU64,
+    /// Servers with `"shared": true`, one process for all sessions.
+    pub(crate) shared: Pool,
 }
 
 /// What the daemon can ask of an open connection.
@@ -193,6 +197,21 @@ struct Session {
     keep_until: Mutex<Option<Instant>>,
     /// `tools/list` requests sent to the live server, to add the lifetime tool to the answer.
     list_ids: Mutex<HashSet<String>>,
+    /// For a shared server: this session's attachment, made on its first request.
+    link: Mutex<Option<Link>>,
+}
+
+impl Sink for Session {
+    fn receive(&self, mut m: Value) {
+        let is_response = m.get("method").is_none() && (m.get("result").is_some() || m.get("error").is_some());
+        if let (true, Some(id)) = (is_response, m.get("id").cloned())
+            && lock(&self.list_ids).remove(&id_key(&id))
+            && m.get("result").is_some()
+        {
+            m["result"] = self.with_lifetime_tool(m["result"].take());
+        }
+        self.send(&m);
+    }
 }
 
 impl Control for Session {
@@ -210,7 +229,34 @@ impl Session {
         lock(&self.spec).lifetime_tool
     }
 
+    fn is_shared(&self) -> bool {
+        lock(&self.spec).shared
+    }
+
+    /// Send a request to the shared server, attaching to it first if needed.
+    fn shared_send(self: &Arc<Self>, msg: Value) -> Result<(), String> {
+        let mut link = lock(&self.link);
+        if link.is_none() {
+            let params = lock(&self.init_params).clone().ok_or("not initialized")?;
+            let spec = lock(&self.spec).clone();
+            let sink: Weak<dyn Sink> = Arc::downgrade(self) as Weak<dyn Sink>;
+            *link = Some(self.d.shared.link(&self.name, &spec, &params, sink, None));
+        }
+        link.as_ref().expect("just set").send(msg, true)
+    }
+
+    /// Updates are picked up only when they cannot cut a call short.
+    fn may_update(&self) -> bool {
+        if self.is_shared() {
+            return lock(&self.link).as_ref().is_none_or(|l| l.in_flight() == 0);
+        }
+        !self.is_live()
+    }
+
     fn lifetime_state(&self) -> lifetime::State {
+        if let Some(l) = lock(&self.link).as_ref() {
+            return l.lifetime_state();
+        }
         let idle_timeout = lock(&self.spec).idle_timeout;
         let keep_until = *lock(&self.keep_until);
         match lock(&self.live).as_ref() {
@@ -227,6 +273,9 @@ impl Session {
     }
 
     fn lifetime(&self, action: &Action) -> Result<String, String> {
+        if let Some(l) = lock(&self.link).as_ref() {
+            return l.lifetime(&self.name, action);
+        }
         let mut st = self.lifetime_state();
         let (text, stop) = lifetime::apply(&self.name, &mut st, action)?;
         *lock(&self.keep_until) = st.keep_until;
@@ -311,15 +360,21 @@ impl Session {
     }
 
     fn is_live(&self) -> bool {
+        if let Some(l) = lock(&self.link).as_ref() {
+            return l.is_live();
+        }
         lock(&self.live).is_some()
     }
 
     fn status_json(&self) -> Value {
         let spec = lock(&self.spec).clone();
-        let mut v = match lock(&self.live).as_ref() {
-            Some(l) => server_status(l.server.pid(), l.last, l.in_flight.len()),
-            None => json!({"state": "sleeping"}),
+        let shared = lock(&self.link).as_ref().map(Link::status_json);
+        let mut v = match (shared, lock(&self.live).as_ref()) {
+            (Some(v), _) => v,
+            (None, Some(l)) => server_status(l.server.pid(), l.last, l.in_flight.len()),
+            (None, None) => json!({"state": "sleeping"}),
         };
+        v["shared"] = json!(spec.shared);
         v["kind"] = json!(if self.adhoc { "run" } else { "connect" });
         v["name"] = json!(self.name);
         v["connected_secs"] = json!(self.started.elapsed().as_secs());
@@ -349,7 +404,15 @@ impl Session {
         let offered = self.lifetime_tool();
         if !self.adhoc {
             match load_spec(&self.d.paths, &self.name) {
-                Ok(spec) => *lock(&self.spec) = spec,
+                Ok(spec) => {
+                    // A shared server with other settings is another process: attach anew on the next call.
+                    let mut link = lock(&self.link);
+                    if link.as_ref().is_some_and(|l| !l.serves(&spec)) {
+                        *link = None;
+                    }
+                    drop(link);
+                    *lock(&self.spec) = spec
+                }
                 Err(e) => log!("{}: keeping the previous settings ({e})", self.name),
             }
         }
@@ -469,7 +532,7 @@ impl Session {
                     l.server.finish();
                 }
             }
-            if last_update_check.elapsed() >= self.d.update_check && !self.is_live() {
+            if last_update_check.elapsed() >= self.d.update_check && self.may_update() {
                 last_update_check = Instant::now();
                 self.check_update();
             }
@@ -478,6 +541,17 @@ impl Session {
 
     /// Forward one client line to the live server. Returns false when there is none (or it died).
     fn forward(&self, raw: &[u8], msg: Option<&Value>) -> bool {
+        if self.is_shared() {
+            let link = lock(&self.link);
+            let Some(l) = link.as_ref().filter(|l| l.is_live()) else { return false };
+            let Some(m) = msg else { return true };
+            if let Err(e) = l.send(m.clone(), false)
+                && let (Some(id), Some(_)) = (m.get("id"), m.get("method"))
+            {
+                self.reply_error(id, -32603, &format!("mcp-lazy: {}: {e}", self.name));
+            }
+            return true;
+        }
         let mut live = lock(&self.live);
         let Some(l) = live.as_mut() else { return false };
         if let Some(m) = msg {
@@ -579,6 +653,13 @@ impl Session {
             }
             // Pick up an update before starting, so the client hears about new tools.
             self.check_update();
+            if self.is_shared() {
+                if let Err(e) = self.shared_send(msg) {
+                    log!("{}: {e}", self.name);
+                    self.reply_error(&id, -32603, &format!("mcp-lazy: {}: {e}", self.name));
+                }
+                continue;
+            }
             match self.start() {
                 Ok(()) => {
                     if !self.forward(&raw, Some(&msg)) {
@@ -667,6 +748,8 @@ fn adhoc_spec(json: &str) -> Result<(String, Spec), String> {
     let lookup = |k: &str| base.get(k).cloned();
     let mut spec = Spec::from_json_with(&spec_json, &lookup)?;
     spec.base_env = Some(base);
+    // Its environment is the client's own: never mix it with another client's.
+    spec.shared = false;
     let mut h = DefaultHasher::new();
     (&spec.command, &spec.args, &spec.cwd).hash(&mut h);
     let stem: String = std::path::Path::new(&spec.command)
@@ -742,6 +825,7 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             generation: AtomicU64::new(0),
             keep_until: Mutex::new(None),
             list_ids: Mutex::new(HashSet::new()),
+            link: Mutex::new(None),
         });
         {
             let s = Arc::clone(&session);
@@ -753,6 +837,7 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
         d.unregister(reg);
         session.closed.store(true, Ordering::SeqCst);
         let _ = lock(&session.writer).shutdown(Shutdown::Both);
+        drop(lock(&session.link).take());
         if let Some(l) = lock(&session.live).take() {
             l.server.finish();
         }
@@ -833,6 +918,7 @@ pub fn run() -> Result<(), String> {
         started: Instant::now(),
         sessions: Mutex::new(BTreeMap::new()),
         next_session: AtomicU64::new(1),
+        shared: Pool::default(),
     });
 
     {

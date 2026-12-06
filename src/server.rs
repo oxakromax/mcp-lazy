@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// What a server name runs, from `servers.json` (or from `mcp-lazy run`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Spec {
     pub command: String,
     pub args: Vec<String>,
@@ -28,6 +28,8 @@ pub struct Spec {
     pub base_env: Option<BTreeMap<String, String>>,
     /// Offer the `mcp_lazy_lifetime` tool for this server (the default).
     pub lifetime_tool: bool,
+    /// One process for every session that uses it (see `shared.rs`).
+    pub shared: bool,
 }
 
 pub const DEFAULT_IDLE_SECS: u64 = 1800;
@@ -166,6 +168,11 @@ impl Spec {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err("`lifetime_tool` must be true or false".into()),
         };
+        let shared = match obj.get("shared") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("`shared` must be true or false".into()),
+        };
         Ok(Spec {
             command,
             args,
@@ -175,6 +182,7 @@ impl Spec {
             idle_timeout,
             base_env: None,
             lifetime_tool,
+            shared,
         })
     }
 }

@@ -33,8 +33,13 @@ fn memory(kb: Option<u64>) -> String {
 fn row(kind: &str, name: &str, v: &Value) -> [String; 7] {
     let running = v["state"] == "running";
     let dash = || "-".to_string();
+    let kind = match v["shared_by"].as_u64() {
+        Some(n) if v["shared"] == true => format!("{kind}, shared ×{n}"),
+        _ if v["shared"] == true => format!("{kind}, shared"),
+        _ => kind.to_string(),
+    };
     [
-        kind.to_string(),
+        kind,
         name.to_string(),
         v["state"].as_str().unwrap_or("?").to_string(),
         if running { v["pid"].to_string() } else { dash() },
@@ -79,15 +84,22 @@ pub fn status(args: &[String]) -> Result<(), String> {
     );
     let mut rows: Vec<[String; 7]> = Vec::new();
     let mut total_kb = 0u64;
+    // A shared server shows up once per session that uses it: count its memory once.
+    let mut counted = std::collections::HashSet::new();
+    let mut add = |v: &Value| {
+        if counted.insert(v["pid"].as_u64()) || v["pid"].is_null() {
+            total_kb += v["rss_kb"].as_u64().unwrap_or(0);
+        }
+    };
     for s in &sessions {
         let kind = s["kind"].as_str().unwrap_or("?");
         if kind == "hub" {
             for b in s["servers"].as_array().into_iter().flatten() {
-                total_kb += b["rss_kb"].as_u64().unwrap_or(0);
+                add(b);
                 rows.push(row("hub", b["name"].as_str().unwrap_or("?"), b));
             }
         } else {
-            total_kb += s["rss_kb"].as_u64().unwrap_or(0);
+            add(s);
             let name = match s["command"].as_str() {
                 Some(c) => format!("{} ({c})", s["name"].as_str().unwrap_or("?")),
                 None => s["name"].as_str().unwrap_or("?").to_string(),

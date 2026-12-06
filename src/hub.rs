@@ -9,7 +9,7 @@
 //!   and the prefix is removed before they reach the real server.
 //! * `initialize` and the lists are answered from the same cache the daemon
 //!   uses, so nothing runs until a request needs a server. Each server then
-//!   starts on its own, for this session only, and stops after its
+//!   starts on its own, for this session only (unless it is `shared`), and stops after its
 //!   `idle_timeout`, exactly as with `connect`.
 //! * `instructions` are the hub's own paragraph followed by each server's
 //!   instructions under a `## <prefix>` heading.
@@ -23,6 +23,7 @@ use crate::daemon::{Control, Daemon, id_key, load_all, lock};
 use crate::lifetime::{self, Action};
 use crate::log::log;
 use crate::server::{self, Server, Spec, encode};
+use crate::shared::{Link, Sink};
 use crate::transport::Stream;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -206,6 +207,22 @@ struct Backend {
     generation: AtomicU64,
     /// The hub's own requests waiting for an answer.
     internal: Mutex<HashMap<String, mpsc::Sender<Value>>>,
+    /// For a shared server: this hub's attachment, made on its first request.
+    link: Mutex<Option<Link>>,
+}
+
+/// Hands a shared server's messages for this hub to the hub, as its pump would.
+struct HubSink {
+    hub: Weak<Hub>,
+    b: Weak<Backend>,
+}
+
+impl Sink for HubSink {
+    fn receive(&self, m: Value) {
+        if let (Some(hub), Some(b)) = (self.hub.upgrade(), self.b.upgrade()) {
+            hub.on_server_message(&b, m, None);
+        }
+    }
 }
 
 impl Backend {
@@ -224,7 +241,27 @@ impl Backend {
             }),
             generation: AtomicU64::new(0),
             internal: Mutex::new(HashMap::new()),
+            link: Mutex::new(None),
         }
+    }
+
+    fn shared(&self) -> bool {
+        lock(&self.st).spec.shared
+    }
+
+    fn is_live(&self) -> bool {
+        if let Some(l) = lock(&self.link).as_ref() {
+            return l.is_live();
+        }
+        lock(&self.st).live.is_some()
+    }
+
+    /// Requests of this hub that the server has not answered yet.
+    fn in_flight(&self) -> usize {
+        if let Some(l) = lock(&self.link).as_ref() {
+            return l.in_flight();
+        }
+        lock(&self.st).live.as_ref().map_or(0, |l| l.in_flight.len())
     }
 
     fn lists(&self) -> Value {
@@ -275,6 +312,7 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<Stream>, writer: 
     let _ = lock(&hub.writer).shutdown(Shutdown::Both);
     let all: Vec<Arc<Backend>> = lock(&hub.backends).values().cloned().collect();
     for b in all {
+        drop(lock(&b.link).take());
         let live = lock(&b.st).live.take();
         if let Some(l) = live {
             l.server.finish();
@@ -300,6 +338,9 @@ impl Hub {
     }
 
     fn lifetime(&self, b: &Backend, action: &Action) -> Result<String, String> {
+        if let Some(l) = lock(&b.link).as_ref() {
+            return l.lifetime(&b.name, action);
+        }
         let mut st = lock(&b.st);
         let mut state = match &st.live {
             Some(l) => lifetime::State {
@@ -355,16 +396,22 @@ impl Hub {
         let servers: Vec<Value> = backends
             .iter()
             .map(|b| {
+                let shared = lock(&b.link).as_ref().map(Link::status_json);
                 let st = lock(&b.st);
-                let mut v = match &st.live {
-                    Some(l) => crate::daemon::server_status(l.server.pid(), l.last, l.in_flight.len()),
-                    None if st.starting => json!({"state": "starting"}),
-                    None => json!({"state": "sleeping"}),
+                let mut v = match (shared, &st.live) {
+                    (Some(v), _) => v,
+                    (None, Some(l)) => crate::daemon::server_status(l.server.pid(), l.last, l.in_flight.len()),
+                    (None, None) if st.starting => json!({"state": "starting"}),
+                    (None, None) => json!({"state": "sleeping"}),
                 };
                 v["name"] = json!(b.name);
+                v["shared"] = json!(st.spec.shared);
                 v["idle_timeout_secs"] = json!(st.spec.idle_timeout.map(|d| d.as_secs()));
-                v["kept_secs"] =
-                    json!(st.keep_until.and_then(|k| k.checked_duration_since(Instant::now())).map(|d| d.as_secs()));
+                if !st.spec.shared {
+                    v["kept_secs"] = json!(
+                        st.keep_until.and_then(|k| k.checked_duration_since(Instant::now())).map(|d| d.as_secs())
+                    );
+                }
                 v
             })
             .collect();
@@ -440,6 +487,23 @@ impl Hub {
     /// Send one line to a server. `start` starts it when it is down; otherwise the
     /// line is dropped (it is a notification). Returns false when the write failed.
     fn deliver(self: &Arc<Self>, b: &Arc<Backend>, raw: Vec<u8>, track: Option<String>, start: bool) -> bool {
+        if b.shared() {
+            let Ok(msg) = serde_json::from_slice::<Value>(&raw) else { return true };
+            let spec = lock(&b.st).spec.clone();
+            let mut link = lock(&b.link);
+            if link.is_none() {
+                if !start {
+                    return true;
+                }
+                let params = lock(&self.init_params).clone().unwrap_or_else(|| json!({}));
+                let sink: Arc<dyn Sink> = Arc::new(HubSink { hub: Arc::downgrade(self), b: Arc::downgrade(b) });
+                *link = Some(self.d.shared.link(&b.name, &spec, &params, Arc::downgrade(&sink), Some(sink)));
+            }
+            let l = link.as_ref().expect("just set");
+            let failed = l.send(msg, start).is_err();
+            drop(link);
+            return !(failed && track.is_some());
+        }
         let mut st = lock(&b.st);
         if let Some(l) = st.live.as_mut() {
             if let Some(k) = &track {
@@ -520,57 +584,8 @@ impl Hub {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            let Ok(mut m) = serde_json::from_slice::<Value>(&line) else { continue };
-            let method = m.get("method").and_then(Value::as_str).map(String::from);
-            match (method, m.get("id").cloned()) {
-                (None, Some(id)) => {
-                    let key = id_key(&id);
-                    if let Some(tx) = lock(&b.internal).remove(&key) {
-                        let _ = tx.send(m);
-                        continue;
-                    }
-                    if id.as_str().is_some_and(|s| s.starts_with(INTERNAL)) {
-                        continue; // an answer nobody waits for (logging/setLevel)
-                    }
-                    if let Some(l) = lock(&b.st).live.as_mut().filter(|l| l.generation == generation) {
-                        l.in_flight.remove(&key);
-                        l.last = Instant::now();
-                    }
-                    let call = lock(&self.calls).remove(&key);
-                    if let (Some((_, method)), Some(result)) = (call, m.get_mut("result")) {
-                        prefix_result(&b.prefix, &method, result);
-                    }
-                    self.send(&m);
-                }
-                (Some(_), Some(id)) => {
-                    // A request to the client: give it an id that cannot clash with another server's.
-                    let hub_id = Value::String(self.new_id(FORWARDED));
-                    lock(&self.forwarded).insert(id_key(&hub_id), (b.name.clone(), id));
-                    m["id"] = hub_id;
-                    self.send(&m);
-                }
-                (Some(method), None) => {
-                    match method.as_str() {
-                        "notifications/resources/updated" => wrap_in_place(&b.prefix, m.pointer_mut("/params/uri")),
-                        "notifications/cancelled" => {
-                            if let Some(r) = m.pointer_mut("/params/requestId") {
-                                let mut fw = lock(&self.forwarded);
-                                let hub_key =
-                                    fw.iter().find(|(_, (n, orig))| *n == b.name && orig == r).map(|(k, _)| k.clone());
-                                if let Some(k) = hub_key {
-                                    fw.remove(&k);
-                                    if let Ok(v) = serde_json::from_str(&k) {
-                                        *r = v;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.send(&m);
-                }
-                (None, None) => {}
-            }
+            let Ok(m) = serde_json::from_slice::<Value>(&line) else { continue };
+            self.on_server_message(&b, m, Some(generation));
         }
         let orphans = {
             let mut st = lock(&b.st);
@@ -596,18 +611,78 @@ impl Hub {
         }
     }
 
+    /// One message from a server (its own process or a shared one) to the client.
+    fn on_server_message(&self, b: &Backend, mut m: Value, generation: Option<u64>) {
+        let method = m.get("method").and_then(Value::as_str).map(String::from);
+        match (method, m.get("id").cloned()) {
+            (None, Some(id)) => {
+                let key = id_key(&id);
+                if let Some(tx) = lock(&b.internal).remove(&key) {
+                    let _ = tx.send(m);
+                    return;
+                }
+                if id.as_str().is_some_and(|s| s.starts_with(INTERNAL)) {
+                    return; // an answer nobody waits for (logging/setLevel)
+                }
+                if let Some(l) = lock(&b.st).live.as_mut().filter(|l| Some(l.generation) == generation) {
+                    l.in_flight.remove(&key);
+                    l.last = Instant::now();
+                }
+                let call = lock(&self.calls).remove(&key);
+                if let (Some((_, method)), Some(result)) = (call, m.get_mut("result")) {
+                    prefix_result(&b.prefix, &method, result);
+                }
+                self.send(&m);
+            }
+            (Some(_), Some(id)) => {
+                // A request to the client: give it an id that cannot clash with another server's.
+                let hub_id = Value::String(self.new_id(FORWARDED));
+                lock(&self.forwarded).insert(id_key(&hub_id), (b.name.clone(), id));
+                m["id"] = hub_id;
+                self.send(&m);
+            }
+            (Some(method), None) => {
+                match method.as_str() {
+                    "notifications/resources/updated" => wrap_in_place(&b.prefix, m.pointer_mut("/params/uri")),
+                    "notifications/cancelled" => {
+                        if let Some(r) = m.pointer_mut("/params/requestId") {
+                            let mut fw = lock(&self.forwarded);
+                            let hub_key =
+                                fw.iter().find(|(_, (n, orig))| *n == b.name && orig == r).map(|(k, _)| k.clone());
+                            if let Some(k) = hub_key {
+                                fw.remove(&k);
+                                if let Ok(v) = serde_json::from_str(&k) {
+                                    *r = v;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.send(&m);
+            }
+            (None, None) => {}
+        }
+    }
+
     /// Ask a running server something on the hub's own account.
     fn internal(&self, b: &Backend, method: &str, params: Value) -> Option<Value> {
         let id = self.new_id(INTERNAL);
         let key = id_key(&Value::String(id.clone()));
         let (tx, rx) = mpsc::channel();
         lock(&b.internal).insert(key.clone(), tx);
-        let sent = match lock(&b.st).live.as_mut() {
-            Some(l) => {
-                l.last = Instant::now();
-                l.server.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).is_ok()
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let shared = lock(&b.link).as_ref().map(|l| l.is_live() && l.send(msg.clone(), false).is_ok());
+        let sent = if let Some(sent) = shared {
+            sent
+        } else {
+            match lock(&b.st).live.as_mut() {
+                Some(l) => {
+                    l.last = Instant::now();
+                    l.server.send(&msg).is_ok()
+                }
+                None => false,
             }
-            None => false,
         };
         let answer = if sent { rx.recv_timeout(INTERNAL_TIMEOUT).ok() } else { None };
         lock(&b.internal).remove(&key);
@@ -619,7 +694,7 @@ impl Hub {
     fn items(&self, b: &Backend, method: &str, field: &str) -> Vec<Value> {
         let lists = b.lists();
         let Some(cached) = lists.get(method) else { return Vec::new() };
-        if lock(&b.st).live.is_some() {
+        if b.is_live() {
             let mut items = Vec::new();
             let mut cursor: Option<Value> = None;
             let mut ok = false;
@@ -712,6 +787,25 @@ impl Hub {
                             }
                             st.removed = false;
                             log!("hub: {name}: offered again");
+                        }
+                        // A shared server: attach to the one with the new settings once
+                        // this hub has no call in flight there.
+                        if st.spec.shared || spec.as_ref().is_some_and(|s| s.shared) {
+                            let own = st.live.is_none() && !st.starting;
+                            drop(st);
+                            // The link's lock is never taken while holding `st` (see `deliver`).
+                            let mut link = lock(&b.link);
+                            if own && link.as_ref().is_none_or(|l| l.in_flight() == 0) {
+                                let mut st = lock(&b.st);
+                                if let Some(s) = spec
+                                    && s != st.spec
+                                {
+                                    *link = None;
+                                    st.spec = s;
+                                }
+                                to_load.push((Arc::clone(b), st.spec.clone()));
+                            }
+                            continue;
                         }
                         // A running server keeps its settings until it stops.
                         if st.live.is_none() && !st.starting {
@@ -835,6 +929,10 @@ or to stop it when you are done (stop).",
             let all: Vec<Arc<Backend>> = lock(&self.backends).values().cloned().collect();
             let mut gone = Vec::new();
             for b in all {
+                // A removed shared server: leave it once this hub's calls are done.
+                if lock(&b.st).removed && b.in_flight() == 0 {
+                    drop(lock(&b.link).take());
+                }
                 let stopped = {
                     let mut st = lock(&b.st);
                     let (idle, removed) = (st.spec.idle_timeout, st.removed);
@@ -856,8 +954,9 @@ or to stop it when you are done (stop).",
                     }
                     l.server.finish();
                 }
+                let linked = lock(&b.link).is_some();
                 let st = lock(&b.st);
-                if st.removed && st.live.is_none() && !st.starting {
+                if st.removed && st.live.is_none() && !st.starting && !linked {
                     gone.push(b.name.clone());
                 }
             }
@@ -865,8 +964,9 @@ or to stop it when you are done (stop).",
                 let mut map = lock(&self.backends);
                 for n in gone {
                     let still = map.get(&n).is_some_and(|b| {
+                        let linked = lock(&b.link).is_some();
                         let st = lock(&b.st);
-                        st.removed && st.live.is_none() && !st.starting
+                        st.removed && st.live.is_none() && !st.starting && !linked
                     });
                     if still {
                         map.remove(&n);
@@ -959,7 +1059,7 @@ or to stop it when you are done (stop).",
                         .cached
                         .as_ref()
                         .is_some_and(|c| c.pointer("/initialize/capabilities/logging").is_some());
-                    if has_logging && lock(&b.st).live.is_some() {
+                    if has_logging && b.is_live() {
                         let m = json!({"jsonrpc": "2.0", "id": self.new_id(INTERNAL), "method": method, "params": {"level": level}});
                         self.deliver(&b, encode(&m), None, false);
                     }

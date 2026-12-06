@@ -72,7 +72,7 @@ mcp-lazy status
 - [Commands](#commands)
 - [`connect` or `hub`?](#connect-or-hub)
 - [The hub in detail](#the-hub-in-detail)
-- [Server lifetime](#server-lifetime)
+- [Server lifetime](#server-lifetime) · [Shared servers](#shared-servers)
 - [Things to know](#things-to-know) · [Security](#security)
 - [Troubleshooting](#troubleshooting)
 - [Going back](#going-back)
@@ -113,7 +113,8 @@ MCP client ──stdio──▶ mcp-lazy connect NAME ──local socket──�
 - `mcp-lazy daemon` reads `servers.json`, keeps the cache, starts and stops the
   real servers, and exits 10 minutes after its last connection closes.
 - Each client session gets its own real server process, so open documents and
-  other state are never shared between sessions.
+  other state are never shared between sessions, unless you mark a server
+  [`shared`](#shared-servers).
 - Lazy start works per server, not per tool: calling one tool of a server starts
   that server (with all its tools), and nothing else.
 
@@ -234,6 +235,7 @@ Any stdio MCP server works: whatever you would put in your client's `command` an
 | `key_files` | extra files whose change means "the server was updated", for when the command itself does not change (a wrapper script, a launcher, an install record) |
 | `idle_timeout` | seconds without traffic before the real server is stopped; default `1800`; `0` keeps it until the session ends |
 | `lifetime_tool` | adds the [`mcp_lazy_lifetime`](#server-lifetime) tool, so the agent can keep this server up longer or stop it when done; default `true`, `false` leaves it out |
+| `shared` | `true` runs one process for every session that uses this server, instead of one per session; only for servers that keep no state between calls. See [Shared servers](#shared-servers); default `false` |
 
 **Secrets.** In `command`, `args`, `env` and `cwd`, `${NAME}` is replaced by an
 environment variable (`${NAME:-default}` falls back when it is unset or empty) and `{file:/path/to/secret}` by that file's contents (without
@@ -576,6 +578,52 @@ must never be dropped, `idle_timeout: 0` is simpler than counting on the agent.
 **You**, from a terminal: `mcp-lazy keep NAME 2h` and `mcp-lazy stop NAME` act on
 that server in every open session, whether or not it has the tool, and
 `mcp-lazy status` shows the remaining extension.
+
+## Shared servers
+
+Many MCP servers are thin wrappers around a web API: they keep nothing between
+calls, so one process could serve every session. Mark such a server with
+`"shared": true` in servers.json and every session that uses it, through
+`connect` or the hub, talks to the same process:
+
+```json
+{
+  "weather": { "command": "npx", "args": ["-y", "some-weather-mcp"], "shared": true }
+}
+```
+
+With five sessions open, that is one process instead of five.
+
+- **Only for servers without per-session state.** A shared server sees every
+  session's calls. Do not share a browser, an editor, a server that works on
+  files under the client's roots, or one that holds a login, a transaction or
+  open documents: one session would see or change another's. `import` never
+  sets `shared`; you choose.
+- **Ids stay private.** mcp-lazy rewrites each session's request ids (and
+  progress tokens and cancellations) on the way in and restores them on the way
+  out, so every session gets only its own answers and progress.
+- **Questions from the server** (`sampling/createMessage`, `roots/list`,
+  `elicitation/create`) go to a session that supports them: the one with the most
+  recent call in progress, which is almost always the call that caused the
+  question, else the one that called last. The server is started with the client
+  capabilities of every attached session. Since the routing is a best guess when
+  several sessions call at once, a server that relies on the client's roots is
+  better left unshared.
+- **Notifications:** `notifications/resources/updated` goes to the sessions
+  subscribed to that resource (the server hears the first `subscribe` and the
+  last `unsubscribe`); list changes and log messages go to every session.
+- **Lifetime:** the process starts on the first call of any session and stops
+  after `idle_timeout` without calls from any of them, or right away when the
+  last session using it closes. `mcp_lazy_lifetime stop` and `mcp-lazy stop` are
+  refused while other sessions use it; `extend` keeps it up for all.
+- **One process at a time per server**: a stdio server usually handles one
+  request after another, so a slow call from one session makes the others wait.
+- Sessions share a process only when the server's settings and the MCP protocol
+  version their client asked for are the same. After a change to servers.json,
+  each session moves to a new process once it has no call in progress; the old
+  one stops when its last session has moved. `mcp-lazy run` is never shared.
+- `mcp-lazy status` lists a shared server under each session that uses it,
+  marked `shared ×N`, and counts its memory once.
 
 ## Things to know
 

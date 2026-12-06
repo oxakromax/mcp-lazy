@@ -182,6 +182,14 @@ impl Client {
 
     fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        self.answer(id, method)
+    }
+
+    /// The answer to request `id`, sent earlier.
+    fn answer(&mut self, id: u64, method: &str) -> Value {
+        if let Some(i) = self.notes.iter().position(|m| m.get("id") == Some(&json!(id)) && m.get("method").is_none()) {
+            return self.notes.remove(i);
+        }
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -194,10 +202,14 @@ impl Client {
     }
 
     fn init(&mut self) -> Value {
+        self.init_with(json!({}))
+    }
+
+    fn init_with(&mut self, capabilities: Value) -> Value {
         let r = self.request(
             1,
             "initialize",
-            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
+            json!({"protocolVersion": "2025-06-18", "capabilities": capabilities, "clientInfo": {"name": "t", "version": "1"}}),
         );
         self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         r
@@ -228,6 +240,21 @@ impl Client {
                 Ok(m) => self.notes.push(m),
                 Err(_) => return false,
             }
+        }
+    }
+
+    /// The next message with this method (a server request or a notification), if one comes.
+    fn next_with(&mut self, method: &str, within: Duration) -> Option<Value> {
+        if let Some(i) = self.notes.iter().position(|m| m["method"] == method) {
+            return Some(self.notes.remove(i));
+        }
+        let deadline = Instant::now() + within;
+        loop {
+            let m = self.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
+            if m["method"] == method {
+                return Some(m);
+            }
+            self.notes.push(m);
         }
     }
 
@@ -1207,5 +1234,122 @@ fn auto_import_moves_a_server_added_while_the_daemon_runs() {
     assert_eq!(read(&w.root.join("config/mcp-lazy/servers.json"))["late"]["args"], json!(["--tools", "l"]));
     assert!(w.log().contains("auto-import: claude: moved late"), "{}", w.log());
     assert!(w.root.join(".claude.json.bak-mcp-lazy-auto").exists());
+    c.close();
+}
+
+// ---------------------------------------------------------------------------
+// shared servers
+
+fn pid_of(text: &str) -> u32 {
+    text.strip_prefix("pid=")
+        .and_then(|t| t.split(' ').next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("{text}"))
+}
+
+#[test]
+fn a_shared_server_runs_once_for_all_sessions_and_stops_when_the_last_leaves() {
+    let w = World::new("shared");
+    w.servers(json!({"api": w.fake(json!({"shared": true}))}));
+    let mut a = w.client("api");
+    a.init();
+    let mut b = w.client("api");
+    b.init();
+    assert_eq!(w.starts(), 1, "only the probe ran");
+
+    // Both sessions use id 2: each gets its own answer, from the same process.
+    let ta = a.call_text(2, "echo");
+    let tb = b.call_text(2, "echo");
+    assert_eq!(ta, tb, "one process answered both");
+    assert_eq!(w.starts(), 2, "the probe and one shared server");
+    let pid = pid_of(&ta);
+
+    // The same id in flight in two sessions at once.
+    a.send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "sleep", "arguments": {"ms": 300}}}));
+    let rb = b.request(3, "tools/call", json!({"name": "echo", "arguments": {}}));
+    let ra = a.answer(3, "tools/call");
+    assert!(ra["result"]["content"][0]["text"].as_str().unwrap().ends_with("tool=sleep"), "{ra}");
+    assert!(rb["result"]["content"][0]["text"].as_str().unwrap().ends_with("tool=echo"), "{rb}");
+
+    let out = w.command_with(&["status", "--json"]).stdin(Stdio::null()).output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let sessions = v["sessions"].as_array().unwrap();
+    assert!(sessions.iter().all(|s| s["pid"] == pid && s["shared_by"] == 2 && s["shared"] == true), "{v}");
+    let table = w.command_with(&["status"]).stdin(Stdio::null()).output().unwrap();
+    let text = String::from_utf8_lossy(&table.stdout);
+    assert!(text.contains("shared"), "{text}");
+
+    // Stopping it from one session would cut the other off.
+    let (text, err) = call_lifetime(&mut a, 4, json!({"action": "stop"}));
+    assert!(err && text.contains("shared with 1 other session"), "{text}");
+
+    // One session leaving does not stop it.
+    b.close();
+    assert_eq!(pid_of(&a.call_text(5, "echo")), pid);
+    assert_eq!(w.starts(), 2);
+    assert!(alive(pid));
+
+    // The last one does.
+    a.close();
+    assert!(wait_until(Duration::from_secs(8), || !alive(pid)), "the shared server should stop");
+}
+
+#[test]
+fn a_shared_server_asks_and_notifies_the_session_that_called() {
+    let w = World::new("shared-ask");
+    w.servers(json!({"api": w.fake(json!({"shared": true}))}));
+    let mut a = w.client("api");
+    a.init_with(json!({"sampling": {}}));
+    let mut b = w.client("api");
+    b.init_with(json!({"sampling": {}, "roots": {}}));
+    b.call_text(2, "echo");
+
+    // Sampling goes to the session whose call asked for it, even though b called last before.
+    a.send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ask", "arguments": {}}}));
+    let ask = a.next_with("sampling/createMessage", Duration::from_secs(10)).expect("a is asked");
+    a.send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"model": "model-a", "role": "assistant",
+        "content": {"type": "text", "text": "hi"}}}));
+    let r = a.answer(3, "tools/call");
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("model-a"), "{r}");
+    assert!(b.next_with("sampling/createMessage", Duration::from_millis(300)).is_none(), "b was not asked");
+
+    // Only b supports roots: a's call is answered with b's roots.
+    a.send(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "ask", "arguments": {"method": "roots/list"}}}));
+    let ask = b.next_with("roots/list", Duration::from_secs(10)).expect("b is asked");
+    b.send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"roots": [{"uri": "file:///b"}]}}));
+    let r = a.answer(4, "tools/call");
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("file:///b"), "{r}");
+
+    // Progress goes to the caller, with its own token.
+    let r = a.request(5, "tools/call", json!({"name": "progress", "arguments": {}, "_meta": {"progressToken": "tok"}}));
+    assert!(r.get("result").is_some(), "{r}");
+    let p = a.next_with("notifications/progress", Duration::from_secs(5)).expect("progress for a");
+    assert_eq!(p["params"]["progressToken"], "tok");
+    assert!(b.next_with("notifications/progress", Duration::from_millis(300)).is_none());
+    assert_eq!(w.starts(), 2);
+    a.close();
+    b.close();
+}
+
+#[test]
+fn the_hub_and_connect_share_one_process() {
+    let w = World::new("shared-hub");
+    w.servers(json!({"api": w.fake(json!({"shared": true})), "own": w.named("own", "x", false)}));
+    let mut h = w.hub(&[]);
+    h.init();
+    let mut c = w.client("api");
+    c.init();
+    let from_hub = h.call_text(2, "api__echo");
+    let direct = c.call_text(2, "echo");
+    assert_eq!(pid_of(&from_hub), pid_of(&direct));
+    assert_eq!(w.starts(), 2, "the probe and one shared server");
+    let out = w.command_with(&["status", "--json"]).stdin(Stdio::null()).output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let hub = v["sessions"].as_array().unwrap().iter().find(|s| s["kind"] == "hub").unwrap().clone();
+    let api = hub["servers"].as_array().unwrap().iter().find(|s| s["name"] == "api").unwrap().clone();
+    assert_eq!(api["shared_by"], 2, "{v}");
+    h.close();
+    assert_eq!(pid_of(&c.call_text(3, "echo")), pid_of(&direct), "still up for the other session");
     c.close();
 }
