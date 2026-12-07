@@ -171,7 +171,8 @@ fn search_tool_defs(servers: &[String]) -> Value {
         },
         {
             "name": CALL_TOOL,
-            "description": format!("Call a tool that `{SEARCH_TOOL}` found, by its full name (`server__tool`), with arguments that follow its input schema."),
+            "description": format!("Call a tool that `{SEARCH_TOOL}` found, by its full name (`server__tool`), with arguments that follow its input schema. \
+    Its annotations, when the server gives them, say whether it only reads (`readOnlyHint`) or may change or delete things (`destructiveHint`)."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -235,7 +236,15 @@ fn search_tools(tools: &[Value], query: &str, server: Option<&str>, limit: usize
         .map(|(_, _, t)| {
             let mut t = t.clone();
             if let Some(o) = t.as_object_mut() {
-                o.retain(|k, _| matches!(k.as_str(), "name" | "description" | "inputSchema"));
+                o.retain(|k, _| matches!(k.as_str(), "name" | "description" | "inputSchema" | "annotations"));
+                // The server's hints say whether the tool only reads or may change or delete things;
+                // call_tool cannot carry them to the client, so the agent gets them here.
+                if let Some(a) = o.get_mut("annotations").and_then(Value::as_object_mut) {
+                    a.retain(|k, v| k.ends_with("Hint") && v.is_boolean());
+                }
+                if o.get("annotations").and_then(Value::as_object).is_some_and(|a| a.is_empty()) {
+                    o.remove("annotations");
+                }
             }
             t
         })
@@ -1385,8 +1394,8 @@ mod tests {
     #[test]
     fn search_ranks_tools_that_match_every_keyword_first() {
         let tools = vec![
-            json!({"name": "mail__send", "description": "Send an email.", "inputSchema": {"type": "object"}, "annotations": {}}),
-            json!({"name": "mail__list", "description": "List emails in a folder.", "inputSchema": {"type": "object"}}),
+            json!({"name": "mail__send", "description": "Send an email.", "inputSchema": {"type": "object"}, "annotations": {"title": "Send", "destructiveHint": false, "readOnlyHint": false}, "_meta": {}}),
+            json!({"name": "mail__list", "description": "List emails in a folder.", "inputSchema": {"type": "object"}, "annotations": {"title": "List"}}),
             json!({"name": "chat__send", "description": "Send a chat message.", "inputSchema": {"type": "object"}}),
             json!({"name": "files__read", "description": "Read a file.", "inputSchema": {"type": "object"}}),
         ];
@@ -1399,7 +1408,10 @@ mod tests {
         assert_eq!(names(search_tools(&tools, "zzz", None, 8)), Vec::<String>::new());
         let found = search_tools(&tools, "MAIL send", None, 1);
         assert_eq!(found["tools"][0]["inputSchema"]["type"], "object");
-        assert!(found["tools"][0].get("annotations").is_none(), "only what calling it needs");
+        assert_eq!(found["tools"][0]["annotations"], json!({"destructiveHint": false, "readOnlyHint": false}));
+        assert!(found["tools"][0].get("_meta").is_none(), "only what calling it needs");
+        let list = search_tools(&tools, "list", None, 1);
+        assert!(list["tools"][0].get("annotations").is_none(), "no hints, no annotations");
         // No query: every name, without schemas.
         let all = search_tools(&tools, "  ", Some("mail"), 1);
         assert_eq!(names(all.clone()), ["mail__send", "mail__list"]);

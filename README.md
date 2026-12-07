@@ -587,7 +587,9 @@ under `mcpServers`; VS Code: the same under `servers`, with `"type": "stdio"`.)
 - **`--search` offers two tools instead of all of them**, for clients that expose
   only part of a long tool list, or to keep the list out of the agent's context.
   `search_tools` takes keywords (and optionally `server` and `limit`) and returns
-  the best-matching tools with their names, descriptions and input schemas; with
+  the best-matching tools with their names, descriptions, input schemas and the
+  server's hints (`readOnlyHint`, `destructiveHint`, ...), since a client sees every
+  call as `call_tool` and cannot show them itself; with
   an empty query it lists every tool's name and the start of its description.
   `call_tool` takes a tool's full `name` and its `arguments` and calls it, as if
   the client had called it directly. The instructions explain both. Searching
