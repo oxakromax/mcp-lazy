@@ -419,10 +419,11 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    match b.create(dir) {
+    let created = std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(dir);
+    #[cfg(not(unix))]
+    let created = fs::create_dir(dir);
+    match created {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(format!("{}: {e}", dir.display())),
         _ => Ok(()),
     }

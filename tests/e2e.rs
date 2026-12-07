@@ -28,6 +28,12 @@ struct World {
     env: Vec<(String, String)>,
 }
 
+/// The file in `dir` with this extension: the daemon's files are named after servers.json.
+fn file_in(dir: &Path, extension: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    entries.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == extension))
+}
+
 impl World {
     fn new(test: &str) -> World {
         let root = std::env::temp_dir().join(format!("mcpl-{}-{test}", std::process::id()));
@@ -90,8 +96,8 @@ impl World {
 
     /// The daemon's socket or endpoint file, named after servers.json (`mcp-lazy-HASH`).
     fn endpoint(&self) -> Option<PathBuf> {
-        let entries = fs::read_dir(self.root.join("run")).ok()?;
-        entries.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "sock" || x == "endpoint"))
+        let run = self.root.join("run");
+        file_in(&run, "sock").or_else(|| file_in(&run, "endpoint"))
     }
 
     fn servers(&self, servers: Value) {
@@ -1402,8 +1408,7 @@ fn exits(mut child: Child) -> bool {
 
 /// Whether the daemon idles out (MCP_LAZY_DAEMON_IDLE is one second in tests).
 fn daemon_exits(w: &World) -> bool {
-    let (sock, endpoint) = (w.root.join("run/mcp-lazy.sock"), w.root.join("run/mcp-lazy.endpoint"));
-    wait_until(Duration::from_secs(10), || !sock.exists() && !endpoint.exists())
+    wait_until(Duration::from_secs(10), || w.endpoint().is_none())
 }
 
 fn timed_out(r: &Value, secs: u64) -> bool {
@@ -1412,7 +1417,7 @@ fn timed_out(r: &Value, secs: u64) -> bool {
 
 #[test]
 fn a_start_that_never_answers_times_out_and_the_next_call_starts_again() {
-    let mut w = World::new("start-timeout");
+    let mut w = World::new("start-tout");
     w.set_env("MCP_LAZY_START_TIMEOUT", "2");
     let (hang, children) = (w.root.join("hang"), w.root.join("children"));
     // Like `npx` -> `node`: the kill has to reach what the server started too.
@@ -1505,7 +1510,7 @@ fn closing_the_client_cancels_a_start_that_never_answers() {
 
 #[test]
 fn a_shared_start_that_never_answers_fails_every_waiting_session() {
-    let mut w = World::new("shared-start-timeout");
+    let mut w = World::new("sh-start-to");
     w.set_env("MCP_LAZY_START_TIMEOUT", "2");
     let hang = w.root.join("hang");
     w.servers(json!({"api": w.fake(json!({"shared": true, "args": ["--hang-init", hang]}))}));
@@ -1536,7 +1541,7 @@ fn a_shared_start_that_never_answers_fails_every_waiting_session() {
 
 #[test]
 fn a_shared_start_is_cancelled_when_its_last_session_leaves() {
-    let mut w = World::new("shared-start-cancel");
+    let mut w = World::new("sh-start-can");
     w.set_env("MCP_LAZY_START_TIMEOUT", "120");
     let hang = w.root.join("hang");
     w.servers(json!({"api": w.fake(json!({"shared": true, "args": ["--hang-init", hang]}))}));
@@ -1579,7 +1584,7 @@ fn hanging(w: &World, name: &str, hang: &Path) -> Value {
 
 #[test]
 fn the_hub_times_out_a_start_that_never_answers() {
-    let mut w = World::new("hub-start-timeout");
+    let mut w = World::new("hub-start-to");
     w.set_env("MCP_LAZY_START_TIMEOUT", "2");
     let hang = w.root.join("hang");
     w.servers(json!({"one": hanging(&w, "one", &hang), "two": w.named("two", "y", false)}));
@@ -1603,7 +1608,7 @@ fn the_hub_times_out_a_start_that_never_answers() {
 
 #[test]
 fn closing_the_hub_client_cancels_a_start_that_never_answers() {
-    let mut w = World::new("hub-start-cancel");
+    let mut w = World::new("hub-start-ca");
     w.set_env("MCP_LAZY_START_TIMEOUT", "120");
     let hang = w.root.join("hang");
     w.servers(json!({"one": hanging(&w, "one", &hang)}));
@@ -1695,7 +1700,7 @@ fn a_hub_that_stops_reading_does_not_stall_a_shared_server() {
 
 #[test]
 fn a_session_too_far_behind_a_shared_server_is_disconnected() {
-    let mut w = World::new("shared-overflow");
+    let mut w = World::new("sh-overflow");
     w.set_env("MCP_LAZY_SHARED_QUEUE_MB", "1");
     w.servers(json!({"api": w.fake(json!({"shared": true}))}));
     let mut a = w.client("api");
@@ -1719,7 +1724,6 @@ fn a_session_too_far_behind_a_shared_server_is_disconnected() {
     assert!(!String::from_utf8_lossy(&rest).contains("\"id\":3"), "its call was dropped, not answered");
     a.close();
 }
-
 
 /// What a shared fake server was asked about subscriptions, as `<method> <uri>`, by process.
 fn subscription_log(w: &World, pid: u32) -> Vec<String> {
@@ -1921,7 +1925,6 @@ fn the_hub_runs_servers_without_cwd_where_it_was_opened() {
     first.close();
 }
 
-
 // ---- one daemon per servers.json ---------------------------------------------
 
 #[test]
@@ -2071,7 +2074,6 @@ fn two_protocol_versions_keep_their_own_cache_entries() {
     x.close();
 }
 
-
 #[test]
 fn warmup_counts_failed_servers_once_and_names_the_protocol() {
     let w = World::new("warmup-fail");
@@ -2087,7 +2089,6 @@ fn warmup_counts_failed_servers_once_and_names_the_protocol() {
     assert!(text.contains("broken [2025-06-18]: ") && text.contains("broken [2025-03-26]: "), "{text}");
     assert!(text.contains("fine [2025-03-26]: 1 tools"), "{text}");
 }
-
 
 // ---------------------------------------------------------------------------
 // servers that fail to start
@@ -2141,10 +2142,9 @@ fn the_hub_does_not_relaunch_a_failing_server_on_every_check() {
     g.close();
 }
 
-
 #[test]
 fn status_shows_a_server_that_failed_to_start() {
-    let w = World::new("status-failed");
+    let w = World::new("stat-failed");
     w.servers(json!({"ok": w.named("ok", "one", false), "bad": broken(&w, "bad")}));
     let mut c = w.client("bad");
     let r = c.request(1, "initialize", init_params());
@@ -2201,15 +2201,20 @@ fn a_runtime_dir_others_can_write_to_is_refused() {
     let w = World::new("unsafe-run");
     w.servers(json!({"fake": w.fake(json!({}))}));
     let run = w.root.join("run");
+    // Where this world's daemon listens: its socket is named after servers.json.
+    let mut c = w.client("fake");
+    c.init();
+    let sock = w.endpoint().expect("the daemon is running");
+    c.close();
+    assert!(daemon_exits(&w));
     for mode in [0o777, 0o770, 0o720] {
         fs::set_permissions(&run, fs::Permissions::from_mode(mode)).unwrap();
         refused(&w, &["daemon"], &run, "can be written by other users");
     }
-    assert!(!run.join("mcp-lazy.sock").exists(), "the daemon did not listen there");
+    assert!(w.endpoint().is_none(), "the daemon did not listen there");
 
     // Someone who can write to the directory put a socket of their own there.
     fs::set_permissions(&run, fs::Permissions::from_mode(0o777)).unwrap();
-    let sock = run.join("mcp-lazy.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -2252,7 +2257,7 @@ fn a_symlinked_runtime_dir_is_refused() {
     refused(&w, &["connect", "fake"], &link, "is a symbolic link");
     refused(&w, &["daemon"], &link, "is a symbolic link");
     refused(&w, &["status"], &link, "is a symbolic link");
-    assert!(!w.root.join("run/mcp-lazy.sock").exists());
+    assert!(w.endpoint().is_none());
 }
 
 #[cfg(unix)]
@@ -2268,17 +2273,17 @@ fn the_fallback_runtime_dir_is_created_private() {
     c.init();
     let run = tmp.join("mcp-lazy-someone");
     assert_eq!(mode_of(&run), 0o700);
-    assert_eq!(mode_of(&run.join("mcp-lazy.sock")) & 0o077, 0);
-    assert_eq!(mode_of(&run.join("mcp-lazy.lock")), 0o600);
+    assert_eq!(mode_of(&file_in(&run, "sock").expect("the daemon listens there")) & 0o077, 0);
+    assert_eq!(mode_of(&file_in(&run, "lock").expect("the daemon holds its lock there")), 0o600);
     c.close();
-    assert!(wait_until(Duration::from_secs(10), || !run.join("mcp-lazy.sock").exists()));
+    assert!(wait_until(Duration::from_secs(10), || file_in(&run, "sock").is_none()));
 }
 
 #[cfg(unix)]
 #[test]
 fn the_cache_and_the_daemon_log_are_private() {
     use std::os::unix::fs::PermissionsExt;
-    let w = World::new("private-files");
+    let w = World::new("priv-files");
     w.servers(json!({"fake": w.fake(json!({}))}));
     // Left by an older version with the umask's permissions: tightened.
     let dir = w.root.join("cache/mcp-lazy");
@@ -2351,7 +2356,7 @@ fn the_daemon_survives_a_log_that_cannot_be_written() {
         .stdout(Stdio::null())
         .stderr(fs::OpenOptions::new().write(true).open("/dev/full").unwrap());
     let mut daemon = daemon.spawn().unwrap();
-    assert!(wait_until(Duration::from_secs(5), || w.root.join("run/mcp-lazy.sock").exists()));
+    assert!(wait_until(Duration::from_secs(5), || w.endpoint().is_some()));
     let mut c = w.client("fake");
     c.init();
     assert_eq!(c.tool_names(2), ["echo", "sleep"]);
@@ -2374,7 +2379,7 @@ fn names_in(list: &Value) -> Vec<String> {
 
 #[test]
 fn a_hub_list_waiting_for_a_busy_server_does_not_hold_up_the_session() {
-    let w = World::new("hub-busy-list");
+    let w = World::new("hub-busylist");
     w.servers(json!({"a": w.named("a", "sleep", false), "b": w.named("b", "two", false)}));
     let mut c = w.hub(&[]);
     c.init();
@@ -2446,7 +2451,6 @@ fn paginated_tools_list_holds_the_lifetime_tool_once() {
     c.close();
 }
 
-
 #[test]
 fn run_passes_the_command_arguments_literally() {
     let w = World::new("runlit");
@@ -2471,7 +2475,7 @@ fn run_passes_the_command_arguments_literally() {
 // import: private files, symlinked client configs, opencode's {env:VAR}
 
 #[cfg(unix)]
-fn mode_of(p: &Path) -> u32 {
+fn mode_through(p: &Path) -> u32 {
     std::os::unix::fs::PermissionsExt::mode(&fs::metadata(p).unwrap().permissions()) & 0o777
 }
 
@@ -2494,15 +2498,15 @@ fn import_creates_private_files_and_keeps_the_clients_mode() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let servers = dir.join("servers.json");
     assert_eq!(read(&servers)["one"]["env"]["API_TOKEN"], "secret");
-    assert_eq!(mode_of(&servers), 0o600, "servers.json holds tokens");
-    assert_eq!(mode_of(&dir), 0o700);
-    assert_eq!(mode_of(&claude), 0o600, "the client's file keeps its mode");
+    assert_eq!(mode_through(&servers), 0o600, "servers.json holds tokens");
+    assert_eq!(mode_through(&dir), 0o700);
+    assert_eq!(mode_through(&claude), 0o600, "the client's file keeps its mode");
     let backup = fs::read_dir(&w.root)
         .unwrap()
         .map(|e| e.unwrap().path())
         .find(|p| p.to_string_lossy().contains(".bak-mcp-lazy-"))
         .expect("backup");
-    assert_eq!(mode_of(&backup), 0o600);
+    assert_eq!(mode_through(&backup), 0o600);
 
     // A looser servers.json is tightened when it is rewritten, and a client file keeps a looser mode.
     chmod(&servers, 0o644);
@@ -2511,21 +2515,20 @@ fn import_creates_private_files_and_keeps_the_clients_mode() {
     let out = w.command_with(&["import", "claude", "--write"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(read(&servers).get("two").is_some());
-    assert_eq!(mode_of(&servers), 0o600);
-    assert_eq!(mode_of(&claude), 0o640);
+    assert_eq!(mode_through(&servers), 0o600);
+    assert_eq!(mode_through(&claude), 0o640);
 
     // settings.json (auto-import) is private too.
     let out = w.command_with(&["auto-import", "off"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(mode_of(&dir.join("settings.json")), 0o600);
+    assert_eq!(mode_through(&dir.join("settings.json")), 0o600);
     assert!(fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp")));
 }
-
 
 #[cfg(unix)]
 #[test]
 fn import_through_a_symlinked_client_config_updates_the_real_file() {
-    let w = World::new("import-symlink");
+    let w = World::new("imp-symlink");
     w.servers(json!({}));
     let dotfiles = w.root.join("dotfiles");
     fs::create_dir_all(&dotfiles).unwrap();
@@ -2562,13 +2565,13 @@ fn import_through_a_symlinked_client_config_updates_the_real_file() {
     assert!(fs::symlink_metadata(&outer).unwrap().file_type().is_symlink());
     assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     assert_eq!(read(&real)["mcpServers"]["two"]["args"], json!(["connect", "two"]));
-    assert_eq!(mode_of(&real), 0o640);
+    assert_eq!(mode_through(&real), 0o640);
 }
 
 #[cfg(unix)]
 #[test]
 fn auto_import_keeps_a_symlinked_client_config_a_link() {
-    let w = World::new("autoimport-symlink");
+    let w = World::new("autoimp-link");
     w.servers(json!({"fake": w.fake(json!({}))}));
     let real = w.root.join("dotfiles/claude.json");
     fs::create_dir_all(real.parent().unwrap()).unwrap();
@@ -2593,7 +2596,7 @@ fn auto_import_keeps_a_symlinked_client_config_a_link() {
 #[cfg(unix)]
 #[test]
 fn import_refuses_a_dangling_or_looping_symlink() {
-    let w = World::new("import-badlinks");
+    let w = World::new("imp-badlink");
     w.servers(json!({}));
     let target = w.root.join("nowhere/mcp.json");
     let dangling = w.root.join("dangling.json");
@@ -2624,7 +2627,6 @@ fn import_refuses_a_dangling_or_looping_symlink() {
         fs::read_dir(&w.root).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".bak-mcp-lazy"))
     );
 }
-
 
 #[test]
 fn import_from_opencode_translates_env_references() {
