@@ -29,7 +29,6 @@ use crate::transport::Stream;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::net::Shutdown;
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -244,7 +243,7 @@ impl Sink for HubSink {
         if let Some(hub) = self.hub.upgrade() {
             hub.closed.store(true, Ordering::SeqCst);
             // Not through `writer`: the write that is stuck holds its lock.
-            let _ = hub.conn.shutdown(Shutdown::Both);
+            hub.conn.hang_up();
         }
     }
 }
@@ -347,7 +346,7 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, cwd: Option<String>, reader: BufRea
     hub.run(reader);
     hub.d.unregister(reg);
     hub.closed.store(true, Ordering::SeqCst);
-    let _ = hub.conn.shutdown(Shutdown::Both);
+    hub.conn.hang_up();
     let all: Vec<Arc<Backend>> = lock(&hub.backends).values().cloned().collect();
     for b in all {
         // A server that is still starting has nobody left to start for.

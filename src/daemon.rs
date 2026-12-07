@@ -35,7 +35,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
-use std::net::Shutdown;
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -234,7 +233,7 @@ impl Sink for Session {
     fn disconnect(&self) {
         self.closed.store(true, Ordering::SeqCst);
         // Not through `writer`: the write that is stuck holds its lock.
-        let _ = self.conn.shutdown(Shutdown::Both);
+        self.conn.hang_up();
     }
 }
 
@@ -966,7 +965,7 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
         session.closed.store(true, Ordering::SeqCst);
         // A server that is still starting has nobody left to start for.
         session.abort.cancel();
-        let _ = session.conn.shutdown(Shutdown::Both);
+        session.conn.hang_up();
         drop(lock(&session.link).take());
         if let Some(l) = lock(&session.live).take() {
             l.server.finish();

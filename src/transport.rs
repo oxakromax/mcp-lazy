@@ -61,6 +61,18 @@ impl Stream {
         }
     }
 
+    /// End the connection under the threads that are reading and writing it:
+    /// their blocked calls return and later ones fail. `shutdown` alone does
+    /// that everywhere but on Windows, where a blocked call stays blocked.
+    pub fn hang_up(&self) {
+        let _ = self.shutdown(Shutdown::Both);
+        #[cfg(windows)]
+        {
+            let Stream::Tcp(s) = self;
+            crate::proc::cancel_socket_io(s);
+        }
+    }
+
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         match self {
             #[cfg(unix)]

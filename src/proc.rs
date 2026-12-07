@@ -283,6 +283,14 @@ pub fn socket_not_inheritable(s: &std::net::TcpStream) {
     hygiene::not_inheritable(s.as_raw_socket() as hygiene::Handle);
 }
 
+/// Make the reads and writes other threads are blocked in on this socket fail
+/// now: on Windows, `shutdown` does not wake them.
+#[cfg(windows)]
+pub fn cancel_socket_io(s: &std::net::TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    hygiene::cancel_io(s.as_raw_socket() as hygiene::Handle);
+}
+
 #[cfg(windows)]
 mod hygiene {
     use std::ffi::c_void;
@@ -296,6 +304,15 @@ mod hygiene {
     unsafe extern "system" {
         fn GetStdHandle(which: u32) -> Handle;
         fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
+        fn CancelIoEx(h: Handle, overlapped: *mut c_void) -> i32;
+    }
+
+    /// Cancel every operation pending on the file behind `h`, whichever thread
+    /// or duplicate of the handle started it.
+    pub fn cancel_io(h: Handle) {
+        // SAFETY: CancelIoEx takes a handle and an optional OVERLAPPED (null: all
+        // operations); with nothing pending or a stale handle it fails, harmlessly.
+        unsafe { CancelIoEx(h, std::ptr::null_mut()) };
     }
 
     /// Clear the inherit flag. This only touches this process's handle table.

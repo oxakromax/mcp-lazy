@@ -1717,7 +1717,7 @@ fn a_session_too_far_behind_a_shared_server_is_disconnected() {
     writeln!(b.get_mut(), "{}", flood(last)).unwrap();
     assert_eq!(pid_of(&a.call_text(3, "echo")), pid, "answered after the flood, by the same process");
     // Only what the system does not buffer for the connection waits in the queue, and
-    // Windows buffers far more than Linux: flood again until the queue is over its limit.
+    // how much that is depends on the system: flood again until the queue is over its limit.
     let disconnected = || w.log().contains("disconnected a session that does not read");
     while !wait_until(Duration::from_secs(3), disconnected) && last < 26 {
         last += 1;
