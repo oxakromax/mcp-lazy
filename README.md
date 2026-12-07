@@ -593,8 +593,8 @@ under `mcpServers`; VS Code: the same under `servers`, with `"type": "stdio"`.)
   name, first line of the description and the server's hints (`readOnlyHint`,
   `destructiveHint`, ...), which the client cannot show since every call reaches
   it as `call_tool`; with `names` it returns those tools in full, with their input
-  schemas. Results stay small because some clients (Antigravity) cut long tool
-  results. `call_tool` takes a tool's full `name` and its `arguments` and calls it,
+  schemas, as many as fit in 8 KB (it names the rest, to ask for next). Results
+  stay small because some clients (Antigravity) cut long tool results. `call_tool` takes a tool's full `name` and its `arguments` and calls it,
   as if the client had called it directly. The instructions explain all three.
   Searching reads the cached lists and starts no server; prompts and resources
   are offered as usual. `initialize` waits at most 2 seconds for servers that are

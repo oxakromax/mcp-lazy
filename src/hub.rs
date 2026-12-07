@@ -81,6 +81,10 @@ const SEARCH_MAX: usize = 50;
 const SHORT_DESCRIPTION: usize = 160;
 /// How many tools `search_tools` describes in full at once.
 const DESCRIBE_MAX: usize = 10;
+/// The tools described in full fit in this many bytes; the rest are left for another
+/// call. Antigravity cuts tool results somewhere past 10 KB, and the agent then reads
+/// the rest back from disk or asks again.
+const DESCRIBE_BUDGET: usize = 8_000;
 /// In search mode, `initialize` waits at most this long for servers that are not cached yet
 /// (a new version probes them all again): clients such as Antigravity give up after 5 s.
 /// The others finish in the background; searches wait for them.
@@ -322,15 +326,33 @@ fn search_tools(tools: &[Value], query: &str, server: Option<&str>, limit: usize
 fn describe_tools(tools: &[Value], names: &[String]) -> Value {
     let mut found = Vec::new();
     let mut unknown = Vec::new();
+    let mut later = Vec::new();
+    let mut size = 0;
     for n in names {
         match tools.iter().find(|t| t.get("name").and_then(Value::as_str) == Some(n.as_str())) {
-            Some(t) => found.push(tool_entry(t, true)),
+            Some(t) => {
+                let e = tool_entry(t, true);
+                let len = e.to_string().len();
+                // Always at least one, however long.
+                if !found.is_empty() && (!later.is_empty() || size + len > DESCRIBE_BUDGET) {
+                    later.push(n.clone());
+                    continue;
+                }
+                size += len;
+                found.push(e);
+            }
             None => unknown.push(n.clone()),
         }
     }
     let mut v = json!({"tools": found});
     if !unknown.is_empty() {
         v["unknown"] = json!(unknown);
+    }
+    if !later.is_empty() {
+        v["next"] = json!(format!(
+            "Not described, to keep this answer short: {}. Call {SEARCH_TOOL} with names set to those for them.",
+            later.join(", ")
+        ));
     }
     v
 }
@@ -1637,6 +1659,18 @@ mod tests {
         assert_eq!(v["tools"][0]["inputSchema"]["required"], json!(["q"]));
         assert_eq!(v["tools"][0]["annotations"], json!({"readOnlyHint": true}));
         assert_eq!(v["unknown"], json!(["a__nope"]));
+        assert!(v.get("next").is_none(), "{v}");
+
+        // Past the budget the rest are named for another call.
+        let big = |n: &str| json!({"name": n, "description": "d".repeat(DESCRIBE_BUDGET / 2)});
+        let tools = vec![big("a__1"), big("a__2"), big("a__3")];
+        let v = describe_tools(&tools, &["a__1".into(), "a__2".into(), "a__3".into()]);
+        let got: Vec<&str> = v["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(got, ["a__1"]);
+        assert!(v["next"].as_str().unwrap().contains("a__2, a__3"), "{v}");
+        // One tool alone comes whatever its size.
+        let huge = vec![json!({"name": "a__h", "description": "d".repeat(DESCRIBE_BUDGET * 2)})];
+        assert_eq!(describe_tools(&huge, &["a__h".into()])["tools"].as_array().unwrap().len(), 1);
     }
 
     #[test]
