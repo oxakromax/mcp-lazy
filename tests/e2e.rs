@@ -720,10 +720,15 @@ fn the_search_hub_offers_two_tools_that_find_and_call_the_others() {
     let r = c.request(2, "tools/list", json!({}));
     let names: Vec<&str> =
         r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["search_tools", "call_tool"]);
-    assert_eq!(r["result"]["tools"][0]["inputSchema"]["properties"]["server"]["enum"], json!(["a", "b"]));
-    let description = r["result"]["tools"][0]["description"].as_str().unwrap();
-    assert!(description.contains("- a: one, link\n- b: two"), "{description}");
+    assert_eq!(names, ["list_tools", "search_tools", "call_tool"]);
+    assert_eq!(r["result"]["tools"][1]["inputSchema"]["properties"]["server"]["enum"], json!(["a", "b"]));
+
+    let r = c.request(20, "tools/call", json!({"name": "list_tools", "arguments": {}}));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(text.contains("- a: one, link\n- b: two"), "{text}");
+    let r = c.request(21, "tools/call", json!({"name": "list_tools", "arguments": {"server": "b"}}));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.ends_with("\n- b: two"), "{text}");
     assert_eq!((w.starts_of("a"), w.starts_of("b")), (1, 1), "only the probes ran");
 
     let r = c.request(3, "tools/call", json!({"name": "search_tools", "arguments": {"query": "two"}}));

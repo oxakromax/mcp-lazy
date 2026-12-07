@@ -544,7 +544,7 @@ when you add servers often and don't want to restart sessions. You can use both.
 claude mcp add --scope user hub -- mcp-lazy hub                 # every server
 claude mcp add --scope user hub -- mcp-lazy hub --only a,b      # just these
 claude mcp add --scope user hub -- mcp-lazy hub --except big    # all but these
-claude mcp add --scope user hub -- mcp-lazy hub --search        # two tools that reach all the others
+claude mcp add --scope user hub -- mcp-lazy hub --search        # three tools that reach all the others
 ```
 
 (Codex: `command = "mcp-lazy"`, `args = ["hub"]`; opencode: `["mcp-lazy", "hub"]`;
@@ -584,7 +584,7 @@ under `mcpServers`; VS Code: the same under `servers`, with `"type": "stdio"`.)
   Other requests keep being answered meanwhile.
 - Requests a server sends to the client (sampling, roots, elicitation) get a hub
   id, so two servers cannot clash, and the answer goes back to the right server.
-- **`--search` offers two tools instead of all of them**, for clients that expose
+- **`--search` offers three tools instead of all of them**, for clients that expose
   only part of a long tool list, or to keep the list out of the agent's context.
   `search_tools` takes keywords (and optionally `server` and `limit`) and returns
   the best-matching tools with their names, descriptions, input schemas and the
@@ -592,10 +592,11 @@ under `mcpServers`; VS Code: the same under `servers`, with `"type": "stdio"`.)
   call as `call_tool` and cannot show them itself; with
   an empty query it lists every tool's name and the start of its description.
   `call_tool` takes a tool's full `name` and its `arguments` and calls it, as if
-  the client had called it directly. The instructions explain both, and
-  `search_tools`' description lists every tool's name by server (servers with
-  the same tools share a line; past 16 000 characters only the counts), so the
-  agent knows what there is before it searches. Searching reads the cached
+  the client had called it directly. `list_tools` (optionally for one `server`)
+  gives every tool's name by server in a few lines (servers with the same tools
+  share a line; past 16 000 characters only the counts), so the agent can see
+  what there is before it searches, at the cost of one call instead of a
+  longer tool list in every request. The instructions explain all three. Searching reads the cached
   lists and starts no server; prompts and resources are offered as usual. When
   the servers' tools change, `notifications/tools/list_changed` tells the client
   to read that list again.

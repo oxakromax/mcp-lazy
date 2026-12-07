@@ -63,19 +63,21 @@ Every tool and prompt name starts with the name of the server it belongs to and 
 where they name a tool, prompt or resource, add that server's prefix.";
 
 const INTRO_SEARCH: &str = "This MCP server (mcp-lazy hub) gives access to the tools of several MCP servers \
-through two tools: `search_tools` finds tools by keywords and returns their names, descriptions and input \
-schemas, and `call_tool` calls one of them by name with its arguments. Every tool name starts with the name \
+through three tools: `list_tools` lists every tool's name by server, `search_tools` finds tools by keywords \
+and returns their names, descriptions and input schemas, and `call_tool` calls one of them by name with its \
+arguments. Every tool name starts with the name \
 of the server it belongs to and two underscores: `files__read` is the `read` tool of the `files` server. \
 Search before calling a tool whose exact name and arguments you do not know. Every resource URI starts with \
 `mcp-lazy://<server>/`. The servers' own instructions follow, one section per server; where they name a tool, \
 add that server's prefix and call it through `call_tool`.";
 
-/// `--search`: the two tools offered instead of every server's tools.
+/// `--search`: the three tools offered instead of every server's tools.
+const LIST_TOOL: &str = "list_tools";
 const SEARCH_TOOL: &str = "search_tools";
 const CALL_TOOL: &str = "call_tool";
 const SEARCH_LIMIT: usize = 8;
 const SEARCH_MAX: usize = 50;
-/// Past this size the catalog in `search_tools`' description lists only how many tools each server has.
+/// Past this size `list_tools` gives only how many tools each server has.
 const CATALOG_MAX: usize = 16_000;
 
 /// Which servers of servers.json the hub offers.
@@ -150,8 +152,8 @@ impl Selection {
     }
 }
 
-/// Every tool's name by server, one line each, for `search_tools`' description, so the agent
-/// knows what there is before it searches. Servers with the same tools share a line.
+/// Every tool's name by server, one line each: the `list_tools` answer, so the agent can see what
+/// there is before it searches. Servers with the same tools share a line.
 fn catalog(tools: &[Value]) -> String {
     let mut by_server: Vec<(String, Vec<String>)> = Vec::new();
     for t in tools {
@@ -180,18 +182,29 @@ fn catalog(tools: &[Value]) -> String {
     counts.join("\n")
 }
 
-/// The definitions of `search_tools` and `call_tool`. `servers`: the prefixes on offer;
-/// `catalog`: from [`catalog`].
-fn search_tool_defs(servers: &[String], catalog: &str) -> Value {
+/// The definitions of `list_tools`, `search_tools` and `call_tool`. `servers`: the prefixes on offer.
+fn search_tool_defs(servers: &[String]) -> Value {
     json!({"tools": [
+        {
+            "name": LIST_TOOL,
+            "description": format!(
+                "List the names of every tool of the hub's MCP servers ({}), by server, in a few lines: \
+    call it first when you do not know which tools there are, then `{SEARCH_TOOL}` for the ones you need.",
+                servers.join(", ")
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "enum": servers, "description": "Only this server's tools."}
+                }
+            },
+            "annotations": {"title": "List tools", "readOnlyHint": true, "openWorldHint": false}
+        },
         {
             "name": SEARCH_TOOL,
             "description": format!(
-                "Find tools of the hub's MCP servers ({}). Give keywords; the best matches come back with \
-    their names, descriptions and input schemas, ready for `{CALL_TOOL}`. With an empty query, lists every tool's \
-    name and the start of its description instead (narrow it with `server`).\n\n\
-    Tools by server (full names are `server__tool`; search for one to get its arguments before calling it):\n{catalog}",
-                servers.join(", ")
+                "Find tools of the hub's MCP servers by keywords (or exact names from `{LIST_TOOL}`); the best \
+    matches come back with their names, descriptions, input schemas and hints, ready for `{CALL_TOOL}`."
             ),
             "inputSchema": {
                 "type": "object",
@@ -1099,6 +1112,33 @@ impl Hub {
         Ok(changed)
     }
 
+    /// `list_tools`, in search mode.
+    fn list_call(&self, id: &Value, msg: &Value) {
+        let server = msg.pointer("/params/arguments/server").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let merged = self.merged("tools/list");
+        let tools: Vec<Value> = merged["tools"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter(|t| {
+                server.is_none_or(|s| {
+                    t.get("name").and_then(Value::as_str).is_some_and(|n| n.starts_with(&format!("{s}{SEP}")))
+                })
+            })
+            .cloned()
+            .collect();
+        let text = if tools.is_empty() {
+            format!("No tools{}.", server.map(|s| format!(" for {s:?}")).unwrap_or_default())
+        } else {
+            format!(
+                "Tools by server; the full name is `server__tool`. Use `{SEARCH_TOOL}` to get one's arguments.\n{}",
+                catalog(&tools)
+            )
+        };
+        self.reply(id, lifetime::text_result(&text, false));
+    }
+
     /// `search_tools`, in search mode.
     fn search_call(&self, id: &Value, msg: &Value) {
         let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
@@ -1302,16 +1342,12 @@ or to stop it when you are done (stop).",
                 } else {
                     // Running servers may take a while to answer: keep reading the client meanwhile.
                     let hub = Arc::clone(self);
-                    thread::spawn(move || {
-                        let list = hub.merged(&method);
-                        if hub.sel.search && method == "tools/list" {
-                            let servers: Vec<String> = hub.active().iter().map(|b| b.prefix.clone()).collect();
-                            let tools = list["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
-                            hub.reply(&id, search_tool_defs(&servers, &catalog(tools)));
-                        } else {
-                            hub.reply(&id, list);
-                        }
-                    });
+                    if self.sel.search && method == "tools/list" {
+                        let servers: Vec<String> = self.active().iter().map(|b| b.prefix.clone()).collect();
+                        self.reply(&id, search_tool_defs(&servers));
+                    } else {
+                        thread::spawn(move || hub.reply(&id, hub.merged(&method)));
+                    }
                 }
                 continue;
             }
@@ -1333,6 +1369,11 @@ or to stop it when you are done (stop).",
             }
             if self.sel.search && method == "tools/call" {
                 match msg.pointer("/params/name").and_then(Value::as_str) {
+                    Some(LIST_TOOL) => {
+                        let hub = Arc::clone(self);
+                        thread::spawn(move || hub.list_call(&id, &msg));
+                        continue;
+                    }
                     Some(SEARCH_TOOL) => {
                         let hub = Arc::clone(self);
                         thread::spawn(move || hub.search_call(&id, &msg));
