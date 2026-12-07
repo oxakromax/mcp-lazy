@@ -31,7 +31,8 @@ USAGE:
   mcp-lazy hub [--only a,b] [--except a,b] [--search]
                               one MCP entry for all servers, tools named
                               <server>__<tool>; picks up added servers;
-                              --search offers only search_tools and call_tool
+                              --search offers only list_tools, search_tools
+                              and call_tool
   mcp-lazy import CLIENT [--write] [--only a,b] [--except a,b] [--file PATH]
                               move a client's stdio servers to mcp-lazy
                               (shows what it would do unless --write); CLIENT:

@@ -706,7 +706,7 @@ fn the_hub_prefixes_prompts_and_resources() {
 }
 
 #[test]
-fn the_search_hub_offers_two_tools_that_find_and_call_the_others() {
+fn the_search_hub_offers_three_tools_that_find_and_call_the_others() {
     let w = World::new("hub-search");
     w.servers(json!({"a": w.named("a", "one,link", false), "b": w.named("b", "two", false)}));
     let mut c = w.hub(&["--search"]);
@@ -720,22 +720,31 @@ fn the_search_hub_offers_two_tools_that_find_and_call_the_others() {
     let r = c.request(2, "tools/list", json!({}));
     let names: Vec<&str> =
         r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["search_tools", "call_tool"]);
-    assert_eq!(r["result"]["tools"][0]["inputSchema"]["properties"]["server"]["enum"], json!(["a", "b"]));
-    let description = r["result"]["tools"][0]["description"].as_str().unwrap();
-    assert!(description.contains("- a: one, link\n- b: two"), "{description}");
+    assert_eq!(names, ["list_tools", "search_tools", "call_tool"]);
+    assert_eq!(r["result"]["tools"][1]["inputSchema"]["properties"]["server"]["enum"], json!(["a", "b"]));
+
+    let r = c.request(20, "tools/call", json!({"name": "list_tools", "arguments": {}}));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(text.contains("- a: one, link\n- b: two"), "{text}");
+    let r = c.request(21, "tools/call", json!({"name": "list_tools", "arguments": {"server": "b"}}));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.ends_with("\n- b: two"), "{text}");
     assert_eq!((w.starts_of("a"), w.starts_of("b")), (1, 1), "only the probes ran");
 
     let r = c.request(3, "tools/call", json!({"name": "search_tools", "arguments": {"query": "two"}}));
     let text = r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}"));
     let found: Value = serde_json::from_str(text).unwrap();
     assert_eq!(found["tools"][0]["name"], "b__two", "{text}");
-    assert!(found["tools"][0]["inputSchema"].is_object(), "{text}");
-
-    let r = c.request(4, "tools/call", json!({"name": "search_tools", "arguments": {"query": "", "server": "a"}}));
+    assert!(found["tools"][0].get("inputSchema").is_none(), "short: {text}");
+    assert!(found["next"].as_str().unwrap().contains("names=[...]"), "{text}");
+    let r = c.request(30, "tools/call", json!({"name": "search_tools", "arguments": {"names": ["b__two", "b__zzz"]}}));
     let found: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    let all: Vec<&str> = found["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(all, ["a__one", "a__link"]);
+    assert!(found["tools"][0]["inputSchema"].is_object(), "{found}");
+    assert_eq!(found["unknown"], json!(["b__zzz"]));
+
+    // No query and no names: the same as list_tools.
+    let r = c.request(4, "tools/call", json!({"name": "search_tools", "arguments": {"query": "", "server": "a"}}));
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().ends_with("\n- a: one, link"), "{r}");
 
     let r = c.request(5, "tools/call", json!({"name": "search_tools", "arguments": {"query": "nothing-like-this"}}));
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().starts_with("No tool matches"), "{r}");
@@ -752,6 +761,39 @@ fn the_search_hub_offers_two_tools_that_find_and_call_the_others() {
     assert_eq!(r["result"]["isError"], true, "{r}");
     let r = c.request(9, "tools/call", json!({"name": "call_tool", "arguments": {"name": "zzz__one"}}));
     assert_eq!(r["error"]["code"], -32602, "{r}");
+    c.close();
+}
+
+#[test]
+fn the_search_hub_answers_initialize_without_waiting_for_slow_probes() {
+    let w = World::new("hub-search-slow");
+    let mut slow = w.named("slow", "late", false);
+    slow["args"].as_array_mut().unwrap().extend([json!("--slow-start"), json!("4000")]);
+    w.servers(json!({
+        "broken": {"command": "/no/such/mcp-server"},
+        "fast": w.named("fast", "quick", false),
+        "slow": slow
+    }));
+    let mut c = w.hub(&["--search"]);
+    let t = Instant::now();
+    c.init();
+    let r = c.request(2, "tools/list", json!({}));
+    assert!(t.elapsed() < Duration::from_millis(3500), "took {:?}", t.elapsed());
+    assert_eq!(
+        r["result"]["tools"][1]["inputSchema"]["properties"]["server"]["enum"],
+        json!(["broken", "fast", "slow"])
+    );
+    // A search waits for the server that is still being probed.
+    let r = c.request(3, "tools/call", json!({"name": "search_tools", "arguments": {"query": "late"}}));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(text.contains("slow__late"), "{text}");
+    // A server that did not start is named, so the agent does not take it for absent.
+    let r = c.request(4, "tools/call", json!({"name": "list_tools", "arguments": {}}));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(text.contains("- fast: quick\n- slow: late"), "{text}");
+    assert!(text.contains("\nNot available now (the hub tries again later):\n- broken: failed to start: "), "{text}");
+    let r = c.request(5, "tools/call", json!({"name": "list_tools", "arguments": {"server": "fast"}}));
+    assert!(!r["result"]["content"][0]["text"].as_str().unwrap().contains("broken"), "{r}");
     c.close();
 }
 
