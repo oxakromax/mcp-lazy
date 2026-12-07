@@ -588,7 +588,8 @@ under `mcpServers`; VS Code: the same under `servers`, with `"type": "stdio"`.)
   only part of a long tool list, or to keep the list out of the agent's context.
   `list_tools` (optionally for one `server`) gives every tool's name by server in
   a few lines (servers with the same tools share a line; past 16 000 characters
-  only the counts). `search_tools` with a `query` returns the best matches short:
+  only the counts), and names the servers whose tools are not known yet, with
+  the reason, so the agent does not take them for absent. `search_tools` with a `query` returns the best matches short:
   name, first line of the description and the server's hints (`readOnlyHint`,
   `destructiveHint`, ...), which the client cannot show since every call reaches
   it as `call_tool`; with `names` it returns those tools in full, with their input

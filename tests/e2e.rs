@@ -769,17 +769,31 @@ fn the_search_hub_answers_initialize_without_waiting_for_slow_probes() {
     let w = World::new("hub-search-slow");
     let mut slow = w.named("slow", "late", false);
     slow["args"].as_array_mut().unwrap().extend([json!("--slow-start"), json!("4000")]);
-    w.servers(json!({"fast": w.named("fast", "quick", false), "slow": slow}));
+    w.servers(json!({
+        "broken": {"command": "/no/such/mcp-server"},
+        "fast": w.named("fast", "quick", false),
+        "slow": slow
+    }));
     let mut c = w.hub(&["--search"]);
     let t = Instant::now();
     c.init();
     let r = c.request(2, "tools/list", json!({}));
     assert!(t.elapsed() < Duration::from_millis(3500), "took {:?}", t.elapsed());
-    assert_eq!(r["result"]["tools"][1]["inputSchema"]["properties"]["server"]["enum"], json!(["fast", "slow"]));
+    assert_eq!(
+        r["result"]["tools"][1]["inputSchema"]["properties"]["server"]["enum"],
+        json!(["broken", "fast", "slow"])
+    );
     // A search waits for the server that is still being probed.
     let r = c.request(3, "tools/call", json!({"name": "search_tools", "arguments": {"query": "late"}}));
     let text = r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}"));
     assert!(text.contains("slow__late"), "{text}");
+    // A server that did not start is named, so the agent does not take it for absent.
+    let r = c.request(4, "tools/call", json!({"name": "list_tools", "arguments": {}}));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(text.contains("- fast: quick\n- slow: late"), "{text}");
+    assert!(text.contains("\nNot available now (the hub tries again later):\n- broken: failed to start: "), "{text}");
+    let r = c.request(5, "tools/call", json!({"name": "list_tools", "arguments": {"server": "fast"}}));
+    assert!(!r["result"]["content"][0]["text"].as_str().unwrap().contains("broken"), "{r}");
     c.close();
 }
 

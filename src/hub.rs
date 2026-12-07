@@ -1194,7 +1194,7 @@ impl Hub {
             })
             .cloned()
             .collect();
-        let text = if tools.is_empty() {
+        let mut text = if tools.is_empty() {
             format!("No tools{}.", server.map(|s| format!(" for {s:?}")).unwrap_or_default())
         } else {
             format!(
@@ -1202,7 +1202,49 @@ impl Hub {
                 catalog(&tools)
             )
         };
+        // Servers whose tools are not known, so the agent does not take them for absent.
+        let missing = self.unavailable(server);
+        if !missing.is_empty() {
+            text.push_str("\nNot available now (the hub tries again later):\n");
+            text.push_str(&missing.join("\n"));
+        }
         self.reply(id, lifetime::text_result(&text, false));
+    }
+
+    /// `- name: why` for each server on offer (or `only` that one) whose lists
+    /// are not known: still loading, or its probe failed.
+    fn unavailable(&self, only: Option<&str>) -> Vec<String> {
+        let params = lock(&self.init_params).clone();
+        let mut out: Vec<String> = self
+            .active()
+            .iter()
+            .filter(|b| only.is_none_or(|s| s == b.prefix))
+            .filter_map(|b| {
+                let st = lock(&b.st);
+                if st.cached.is_some() {
+                    return None;
+                }
+                let why = if st.loading {
+                    "still loading".to_string()
+                } else {
+                    let d = &self.d;
+                    match params.as_ref().and_then(|p| d.cache.failure(&d.paths.cache_dir, &b.name, &st.spec, p)) {
+                        Some(f) => {
+                            let first = f.error.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+                            let mut e: String = first.chars().take(SHORT_DESCRIPTION).collect();
+                            if first.chars().count() > SHORT_DESCRIPTION {
+                                e.push('…');
+                            }
+                            format!("failed to start: {e}")
+                        }
+                        None => "not loaded".to_string(),
+                    }
+                };
+                Some(format!("- {}: {why}", b.prefix))
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     /// `search_tools`, in search mode.
