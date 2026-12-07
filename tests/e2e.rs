@@ -706,6 +706,54 @@ fn the_hub_prefixes_prompts_and_resources() {
 }
 
 #[test]
+fn the_search_hub_offers_two_tools_that_find_and_call_the_others() {
+    let w = World::new("hub-search");
+    w.servers(json!({"a": w.named("a", "one,link", false), "b": w.named("b", "two", false)}));
+    let mut c = w.hub(&["--search"]);
+    let init = c.init();
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], false);
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("`search_tools`") && instructions.contains("## a\n\nfake server a"),
+        "{instructions}"
+    );
+    let r = c.request(2, "tools/list", json!({}));
+    let names: Vec<&str> =
+        r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["search_tools", "call_tool"]);
+    assert_eq!(r["result"]["tools"][0]["inputSchema"]["properties"]["server"]["enum"], json!(["a", "b"]));
+    assert_eq!((w.starts_of("a"), w.starts_of("b")), (1, 1), "only the probes ran");
+
+    let r = c.request(3, "tools/call", json!({"name": "search_tools", "arguments": {"query": "two"}}));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}"));
+    let found: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(found["tools"][0]["name"], "b__two", "{text}");
+    assert!(found["tools"][0]["inputSchema"].is_object(), "{text}");
+
+    let r = c.request(4, "tools/call", json!({"name": "search_tools", "arguments": {"query": "", "server": "a"}}));
+    let found: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let all: Vec<&str> = found["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(all, ["a__one", "a__link"]);
+
+    let r = c.request(5, "tools/call", json!({"name": "search_tools", "arguments": {"query": "nothing-like-this"}}));
+    assert!(r["result"]["content"][0]["text"].as_str().unwrap().starts_with("No tool matches"), "{r}");
+
+    let r = c.request(6, "tools/call", json!({"name": "call_tool", "arguments": {"name": "b__two", "arguments": {}}}));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(text.contains("server=b tool=two"), "{text}");
+    assert_eq!((w.starts_of("a"), w.starts_of("b")), (1, 2), "only b started");
+
+    let r = c.request(7, "tools/call", json!({"name": "call_tool", "arguments": {"name": "a__link"}}));
+    assert_eq!(r["result"]["content"][1]["uri"], "mcp-lazy://a/fake://a/doc", "{r}");
+
+    let r = c.request(8, "tools/call", json!({"name": "call_tool", "arguments": {}}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let r = c.request(9, "tools/call", json!({"name": "call_tool", "arguments": {"name": "zzz__one"}}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    c.close();
+}
+
+#[test]
 fn the_hub_offers_only_the_servers_asked_for() {
     let w = World::new("hub-only");
     w.servers(json!({

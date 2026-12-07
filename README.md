@@ -479,7 +479,7 @@ client started the daemon; in an editor prefer `{file:...}` for secrets.
 |---|---|
 | `mcp-lazy connect NAME` | what your client runs for the `servers.json` entry `NAME` |
 | `mcp-lazy run [--idle-timeout SECS] [--] COMMAND [ARGS...]` | the same for a server written right in the client's config, without `servers.json` |
-| `mcp-lazy hub [--only a,b] [--except a,b]` | one client entry for many servers; see [below](#connect-or-hub) |
+| `mcp-lazy hub [--only a,b] [--except a,b] [--search]` | one client entry for many servers; see [below](#connect-or-hub) |
 | `mcp-lazy status [--json]` | the daemon, every open connection, and each server's state, PID, memory and idle time |
 | `mcp-lazy keep NAME DURATION` | keeps `NAME` running for at least `DURATION` (`90m`, `2h`, at most `4h`; `off` clears) in every open session |
 | `mcp-lazy stop NAME` | stops `NAME` now in every open session that runs it (refused while a call is in progress) |
@@ -544,6 +544,7 @@ when you add servers often and don't want to restart sessions. You can use both.
 claude mcp add --scope user hub -- mcp-lazy hub                 # every server
 claude mcp add --scope user hub -- mcp-lazy hub --only a,b      # just these
 claude mcp add --scope user hub -- mcp-lazy hub --except big    # all but these
+claude mcp add --scope user hub -- mcp-lazy hub --search        # two tools that reach all the others
 ```
 
 (Codex: `command = "mcp-lazy"`, `args = ["hub"]`; opencode: `["mcp-lazy", "hub"]`;
@@ -583,6 +584,16 @@ under `mcpServers`; VS Code: the same under `servers`, with `"type": "stdio"`.)
   Other requests keep being answered meanwhile.
 - Requests a server sends to the client (sampling, roots, elicitation) get a hub
   id, so two servers cannot clash, and the answer goes back to the right server.
+- **`--search` offers two tools instead of all of them**, for clients that expose
+  only part of a long tool list, or to keep the list out of the agent's context.
+  `search_tools` takes keywords (and optionally `server` and `limit`) and returns
+  the best-matching tools with their names, descriptions and input schemas; with
+  an empty query it lists every tool's name and the start of its description.
+  `call_tool` takes a tool's full `name` and its `arguments` and calls it, as if
+  the client had called it directly. The instructions explain both. Searching
+  reads the cached lists and starts no server; prompts and resources are offered
+  as usual. The two tools never change, so no `notifications/tools/list_changed`
+  is sent; a server added later shows up in searches right away.
 
 ## Server lifetime
 
