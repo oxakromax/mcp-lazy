@@ -3,7 +3,8 @@
 //! Joins the client's stdin/stdout to the daemon's socket and names the server
 //! it wants. Starts the daemon when it is not running. Uses a couple of MB.
 
-use crate::daemon::RUN_HEADER;
+use crate::daemon::{RUN_HEADER, SESSION_LINE};
+use crate::log;
 use crate::paths::Paths;
 use crate::transport::{self, Stream};
 use crate::{proc, update};
@@ -18,24 +19,30 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
-
 fn start_daemon(paths: &Paths) -> Result<(), String> {
     let exe = env::current_exe().map_err(|e| format!("cannot find my own executable: {e}"))?;
-    fs::create_dir_all(&paths.cache_dir).map_err(|e| e.to_string())?;
-    if fs::metadata(&paths.log).map(|m| m.len() > LOG_ROTATE_BYTES).unwrap_or(false) {
-        let _ = fs::rename(&paths.log, paths.log.with_extension("log.1"));
+    crate::paths::private_dir(&paths.cache_dir).map_err(|e| e.to_string())?;
+    if fs::metadata(&paths.log).map(|m| m.len() > log::rotate_bytes()).unwrap_or(false) {
+        let _ = fs::rename(&paths.log, log::rotated(&paths.log));
     }
-    let log = OpenOptions::new().create(true).append(true).open(&paths.log).map_err(|e| e.to_string())?;
+    let log = crate::paths::open_private(&paths.log, OpenOptions::new().create(true).append(true))
+        .map_err(|e| e.to_string())?;
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
-    cmd.arg("daemon").stdin(Stdio::null()).stdout(log).stderr(log2);
+    // The daemon rotates the file itself (`log::own_file`); stderr stays on it for panics.
+    cmd.arg("daemon").env("MCP_LAZY_LOG_OWN", "1").stdin(Stdio::null()).stdout(log).stderr(log2);
+    if env::var_os("MCP_LAZY_CONFIG").is_some_and(|v| !v.is_empty()) {
+        // Made absolute: the daemon leaves this directory (see `daemon::run`).
+        cmd.env("MCP_LAZY_CONFIG", &paths.config);
+    }
     // Detached, so it outlives the client that started it.
     proc::spawn_detached(&mut cmd).map_err(|e| format!("cannot start the daemon: {e}"))?;
     Ok(())
 }
 
 fn connect(paths: &Paths) -> Result<Stream, String> {
+    // Starting a daemon would not make an unsafe runtime directory safe.
+    transport::refused(paths)?;
     if let Ok(s) = transport::connect(paths) {
         return Ok(s);
     }
@@ -44,6 +51,7 @@ fn connect(paths: &Paths) -> Result<Stream, String> {
     let mut started = Instant::now();
     loop {
         thread::sleep(Duration::from_millis(25));
+        transport::refused(paths)?;
         match transport::connect(paths) {
             Ok(s) => return Ok(s),
             Err(e) if Instant::now() >= deadline => {
@@ -61,7 +69,15 @@ fn connect(paths: &Paths) -> Result<Stream, String> {
 }
 
 pub fn run(name: &str) -> Result<(), String> {
-    run_with(&format!("{name}\n"), name)
+    // The directory goes on a line of its own after the name: a daemon older than
+    // this line drops it (it is not JSON, and no server runs yet) and serves `NAME`.
+    let session = json!({ "cwd": cwd() });
+    run_with(&format!("{name}\n{SESSION_LINE}{session}\n"), name)
+}
+
+/// This process's working directory, where the daemon starts servers that set no `cwd`.
+pub fn cwd() -> Option<String> {
+    env::current_dir().ok().map(|d| d.to_string_lossy().into_owned())
 }
 
 /// Join stdin/stdout to the daemon after sending `header` (one line naming

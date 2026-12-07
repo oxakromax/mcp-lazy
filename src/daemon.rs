@@ -11,6 +11,11 @@
 //! After `idle_timeout` with no traffic and no request in flight the real
 //! server is stopped; the next request starts it again.
 //!
+//! A start runs on its own thread: meanwhile the connection is served as above
+//! and what needs the server waits. A server that has not answered `initialize`
+//! after `MCP_LAZY_START_TIMEOUT` is killed and what waited fails; a client that
+//! leaves ends the start.
+//!
 //! Updates: every `UPDATE_CHECK` the session re-reads its entry in servers.json
 //! and the cache key (executable, key_files). When the lists changed and the
 //! real server is not running, the client gets `notifications/*/list_changed`.
@@ -30,7 +35,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
-use std::net::Shutdown;
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -39,6 +43,8 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_DAEMON_IDLE_SECS: u64 = 600;
 const DEFAULT_UPDATE_CHECK_SECS: u64 = 30;
+/// How long a real server started for a request gets to answer `initialize`.
+const DEFAULT_START_TIMEOUT_SECS: u64 = 90;
 
 /// Sent instead of a server name by `mcp-lazy update`: stop taking connections,
 /// let a new daemon (the new binary) take over, finish the current sessions, exit.
@@ -88,10 +94,11 @@ pub(crate) fn load_all(paths: &Paths) -> Result<Map<String, Value>, String> {
     }
 }
 
-fn load_spec(paths: &Paths, name: &str) -> Result<Spec, String> {
+/// The entry `name` of servers.json, for a session started in `cwd`.
+fn load_spec(paths: &Paths, name: &str, cwd: Option<&str>) -> Result<Spec, String> {
     let all = load_all(paths)?;
     let v = all.get(name).ok_or_else(|| format!("no server named {name:?} in {}", paths.config.display()))?;
-    Spec::from_json(v)
+    Ok(Spec::from_json(v)?.for_session(cwd))
 }
 
 struct Live {
@@ -107,6 +114,8 @@ pub(crate) struct Daemon {
     pub(crate) cache: Cache,
     active: Mutex<(usize, Instant)>,
     pub(crate) update_check: Duration,
+    /// A real server that has not answered `initialize` by then is killed.
+    pub(crate) start_timeout: Duration,
     started: Instant,
     /// Every open connection, for `mcp-lazy status`, `keep` and `stop`.
     sessions: Mutex<BTreeMap<u64, Weak<dyn Control>>>,
@@ -183,9 +192,13 @@ struct Session {
     name: String,
     /// Started by `mcp-lazy run`: its spec came with the connection, not from servers.json.
     adhoc: bool,
+    /// The connector's working directory, for servers.json entries without `cwd`.
+    cwd: Option<String>,
     started: Instant,
     spec: Mutex<Spec>,
     writer: Mutex<Stream>,
+    /// The same connection, to close it while a write to it is stuck.
+    conn: Stream,
     live: Mutex<Option<Live>>,
     /// The client's `initialize` params, repeated to every real server start.
     init_params: Mutex<Option<Value>>,
@@ -199,6 +212,10 @@ struct Session {
     list_ids: Mutex<HashSet<String>>,
     /// For a shared server: this session's attachment, made on its first request.
     link: Mutex<Option<Link>>,
+    /// While the real server starts: the client's lines waiting for it, in order.
+    starting: Mutex<Option<Vec<Vec<u8>>>>,
+    /// Ends a start in progress when the client leaves.
+    abort: server::Abort,
 }
 
 impl Sink for Session {
@@ -211,6 +228,12 @@ impl Sink for Session {
             m["result"] = self.with_lifetime_tool(m["result"].take());
         }
         self.send(&m);
+    }
+
+    fn disconnect(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        // Not through `writer`: the write that is stuck holds its lock.
+        self.conn.hang_up();
     }
 }
 
@@ -313,9 +336,11 @@ impl Session {
         true
     }
 
-    /// A tools/list answer with the lifetime tool added.
+    /// A tools/list answer with the lifetime tool added (to the last page only, so a
+    /// paginated listing holds it once).
     fn with_lifetime_tool(&self, mut list: Value) -> Value {
-        if self.lifetime_tool() {
+        let more = list.get("nextCursor").is_some_and(|c| !c.is_null());
+        if self.lifetime_tool() && !more {
             if !list.get("tools").is_some_and(Value::is_array) {
                 list["tools"] = json!([]);
             }
@@ -369,10 +394,17 @@ impl Session {
     fn status_json(&self) -> Value {
         let spec = lock(&self.spec).clone();
         let shared = lock(&self.link).as_ref().map(Link::status_json);
+        let starting = lock(&self.starting).is_some();
+        let params = lock(&self.init_params).clone();
+        let failure = params.and_then(|p| self.d.cache.failure(&self.d.paths.cache_dir, &self.name, &spec, &p));
         let mut v = match (shared, lock(&self.live).as_ref()) {
             (Some(v), _) => v,
             (None, Some(l)) => server_status(l.server.pid(), l.last, l.in_flight.len()),
-            (None, None) => json!({"state": "sleeping"}),
+            (None, None) if starting => json!({"state": "starting"}),
+            (None, None) => match failure {
+                Some(f) => json!({"state": "failed", "error": f.error}),
+                None => json!({"state": "sleeping"}),
+            },
         };
         v["shared"] = json!(spec.shared);
         v["kind"] = json!(if self.adhoc { "run" } else { "connect" });
@@ -394,8 +426,17 @@ impl Session {
         self.d.cache.load(&self.d.paths.cache_dir, &self.name, &spec, &params)
     }
 
+    /// `current` for periodic checks, which leave a server that failed to start
+    /// alone for a while. `None` while waiting.
+    fn refresh(&self) -> Result<Option<Value>, String> {
+        let params = lock(&self.init_params).clone().ok_or("not initialized")?;
+        let spec = lock(&self.spec).clone();
+        self.d.cache.refresh(&self.d.paths.cache_dir, &self.name, &spec, &params, self.d.update_check)
+    }
+
     /// Re-read servers.json and the cache key; tell the client about lists that changed.
-    fn check_update(&self) {
+    /// `periodic`: no client asked, so a failed server may be left alone (see `refresh`).
+    fn check_update(&self, periodic: bool) {
         if lock(&self.init_params).is_none() {
             return;
         }
@@ -403,7 +444,7 @@ impl Session {
         // change of `lifetime_tool` does not show in the cached lists.
         let offered = self.lifetime_tool();
         if !self.adhoc {
-            match load_spec(&self.d.paths, &self.name) {
+            match load_spec(&self.d.paths, &self.name, self.cwd.as_deref()) {
                 Ok(spec) => {
                     // A shared server with other settings is another process: attach anew on the next call.
                     let mut link = lock(&self.link);
@@ -416,8 +457,10 @@ impl Session {
                 Err(e) => log!("{}: keeping the previous settings ({e})", self.name),
             }
         }
-        let now = match self.current() {
-            Ok(c) => c,
+        let now = if periodic { self.refresh() } else { self.current().map(Some) };
+        let now = match now {
+            Ok(Some(c)) => c,
+            Ok(None) => return,
             Err(e) => {
                 log!("{}: update check failed: {e}", self.name);
                 return;
@@ -448,17 +491,67 @@ impl Session {
         }
     }
 
-    /// Start the real server, run the handshake, and start copying its output to the client.
-    fn start(self: &Arc<Self>) -> Result<(), String> {
-        let params = lock(&self.init_params).clone().ok_or("not initialized")?;
-        let spec = lock(&self.spec).clone();
-        let (srv, out, _) = server::start(&self.name, &spec, &params)?;
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *lock(&self.live) = Some(Live { server: srv, in_flight: HashSet::new(), last: Instant::now(), generation });
-        let me = Arc::clone(self);
-        thread::spawn(move || me.pump(out, generation));
-        log!("{}: started the real server", self.name);
-        Ok(())
+    /// Start the real server and run the handshake, on a thread of its own so
+    /// the session goes on answering pings and sees its client leave. Then send
+    /// the server what waited for it and start copying its output to the client.
+    fn start(self: Arc<Self>) {
+        let started = (|| {
+            let params = lock(&self.init_params).clone().ok_or("not initialized")?;
+            let spec = lock(&self.spec).clone();
+            server::start(&self.name, &spec, &params, self.d.start_timeout, &self.abort)
+        })();
+        // Held until the server has what waited: lines read meanwhile go after those.
+        let mut starting = lock(&self.starting);
+        let queue = starting.take().unwrap_or_default();
+        let (unsent, why) = match started {
+            Ok((srv, out, _)) => {
+                let mut live = lock(&self.live);
+                if self.closed.load(Ordering::SeqCst) {
+                    // The client left while it was starting.
+                    drop(live);
+                    drop(starting);
+                    srv.finish();
+                    return;
+                }
+                let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                let l = live.insert(Live { server: srv, in_flight: HashSet::new(), last: Instant::now(), generation });
+                let unsent: Vec<Vec<u8>> = queue
+                    .into_iter()
+                    .filter(|raw| !Self::pass(l, raw, serde_json::from_slice::<Value>(raw).ok().as_ref()))
+                    .collect();
+                drop(live);
+                drop(starting);
+                let me = Arc::clone(&self);
+                thread::spawn(move || me.pump(out, generation));
+                log!("{}: started the real server", self.name);
+                (unsent, "the MCP server exited before answering".to_string())
+            }
+            Err(e) => {
+                drop(starting);
+                log!("{}: {e}", self.name);
+                (queue, format!("mcp-lazy: {}: {e}", self.name))
+            }
+        };
+        for raw in unsent {
+            if let Ok(m) = serde_json::from_slice::<Value>(&raw)
+                && let (Some(id), Some(_)) = (m.get("id"), m.get("method"))
+            {
+                self.reply_error(id, -32603, &why);
+            }
+        }
+    }
+
+    /// Keep a client line for the server that is starting, or pass it on if
+    /// that start has just finished. Returns false when there is neither.
+    fn hold(&self, raw: &[u8], msg: Option<&Value>) -> bool {
+        let mut starting = lock(&self.starting);
+        match starting.as_mut() {
+            Some(queue) => {
+                queue.push(raw.to_vec());
+                true
+            }
+            None => self.forward(raw, msg),
+        }
     }
 
     /// Server -> client. Tracks answered requests; when the server exits, fails
@@ -534,7 +627,7 @@ impl Session {
             }
             if last_update_check.elapsed() >= self.d.update_check && self.may_update() {
                 last_update_check = Instant::now();
-                self.check_update();
+                self.check_update(true);
             }
         }
     }
@@ -554,6 +647,12 @@ impl Session {
         }
         let mut live = lock(&self.live);
         let Some(l) = live.as_mut() else { return false };
+        Self::pass(l, raw, msg)
+    }
+
+    /// Write one client line to a live server, tracking the request it carries.
+    /// Returns false when the server did not take it.
+    fn pass(l: &mut Live, raw: &[u8], msg: Option<&Value>) -> bool {
         if let Some(m) = msg {
             match (m.get("method").and_then(Value::as_str), m.get("id")) {
                 (Some("notifications/cancelled"), _) => {
@@ -620,7 +719,11 @@ impl Session {
                 }
                 continue;
             }
-            let Some(id) = id else { continue }; // notifications while the server is down
+            let Some(id) = id else {
+                // A notification: dropped while the server is down, kept for one that is starting.
+                self.hold(&raw, Some(&msg));
+                continue;
+            };
             if method == "ping" {
                 self.send(&json!({"jsonrpc": "2.0", "id": id, "result": {}}));
                 continue;
@@ -651,8 +754,12 @@ impl Session {
             if method.is_empty() {
                 continue; // a response to a server request, but the server is gone
             }
+            // The server is starting already: this waits for it too.
+            if self.hold(&raw, Some(&msg)) {
+                continue;
+            }
             // Pick up an update before starting, so the client hears about new tools.
-            self.check_update();
+            self.check_update(false);
             if self.is_shared() {
                 if let Err(e) = self.shared_send(msg) {
                     log!("{}: {e}", self.name);
@@ -660,17 +767,9 @@ impl Session {
                 }
                 continue;
             }
-            match self.start() {
-                Ok(()) => {
-                    if !self.forward(&raw, Some(&msg)) {
-                        self.reply_error(&id, -32603, "the MCP server exited before answering");
-                    }
-                }
-                Err(e) => {
-                    log!("{}: {e}", self.name);
-                    self.reply_error(&id, -32603, &format!("mcp-lazy: {}: {e}", self.name));
-                }
-            }
+            *lock(&self.starting) = Some(vec![raw]);
+            let me = Arc::clone(self);
+            thread::spawn(move || me.start());
         }
     }
 }
@@ -681,6 +780,26 @@ pub(crate) const STATUS_HEADER: &str = "@status";
 pub(crate) const RUN_HEADER: &str = "@run ";
 /// First line of `mcp-lazy keep` / `stop`: `@control {"server", "action", "secs"}`.
 pub(crate) const CONTROL_HEADER: &str = "@control ";
+/// Second line of a `connect` connection, after the server name: `@session {"cwd"}`.
+/// Optional: connectors older than it send the client's first message instead.
+pub(crate) const SESSION_LINE: &str = "@session ";
+
+/// `cwd` of a JSON header (`@session`, `@hub`).
+fn header_cwd(json: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json.trim()).ok()?;
+    v.get("cwd")?.as_str().filter(|d| !d.is_empty()).map(String::from)
+}
+
+/// The directory a `SESSION_LINE` names, if the connector sent one. No client
+/// message starts with `@`, so the first byte tells.
+fn session_cwd(reader: &mut BufReader<Stream>) -> Option<String> {
+    if reader.fill_buf().ok()?.first() != Some(&b'@') {
+        return None;
+    }
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    header_cwd(line.strip_prefix(SESSION_LINE)?)
+}
 
 fn control_request(d: &Daemon, req: &str) -> Value {
     let parsed: Result<(String, Action), String> = (|| {
@@ -745,8 +864,8 @@ fn adhoc_spec(json: &str) -> Result<(String, Spec), String> {
     if let Some(o) = spec_json.as_object_mut() {
         o.remove("env");
     }
-    let lookup = |k: &str| base.get(k).cloned();
-    let mut spec = Spec::from_json_with(&spec_json, &lookup)?;
+    // The client already resolved these: nothing is expanded.
+    let mut spec = Spec::from_json_literal(&spec_json)?;
     spec.base_env = Some(base);
     // Its environment is the client's own: never mix it with another client's.
     spec.shared = false;
@@ -781,8 +900,9 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             return Ok(());
         }
         if let Some(selection) = name.strip_prefix(hub::HEADER) {
+            let cwd = header_cwd(selection);
             let selection = hub::Selection::from_header(selection)?;
-            hub::serve(Arc::clone(&d), selection, reader, writer);
+            hub::serve(Arc::clone(&d), selection, cwd, reader, writer);
             return Ok(());
         }
         if name.trim().is_empty() {
@@ -796,6 +916,7 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             let _ = transport::connect(&d.paths);
             return Ok(());
         }
+        let mut cwd = None;
         let (name, spec, adhoc) = if let Some(json) = name.strip_prefix(RUN_HEADER) {
             match adhoc_spec(json.trim_end()) {
                 Ok((name, spec)) => (name, spec, true),
@@ -806,18 +927,22 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             if !valid_name(&name) {
                 return reject(reader, writer, &name, "invalid server name");
             }
-            match load_spec(&d.paths, &name) {
+            cwd = session_cwd(&mut reader);
+            match load_spec(&d.paths, &name, cwd.as_deref()) {
                 Ok(spec) => (name, spec, false),
                 Err(e) => return reject(reader, writer, &name, &e),
             }
         };
+        let again = writer.try_clone().map_err(|e| e.to_string())?;
         let session = Arc::new(Session {
             d: Arc::clone(&d),
             name,
             adhoc,
+            cwd,
             started: Instant::now(),
             spec: Mutex::new(spec),
             writer: Mutex::new(writer),
+            conn: again,
             live: Mutex::new(None),
             init_params: Mutex::new(None),
             served: Mutex::new(None),
@@ -826,6 +951,8 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
             keep_until: Mutex::new(None),
             list_ids: Mutex::new(HashSet::new()),
             link: Mutex::new(None),
+            starting: Mutex::new(None),
+            abort: server::Abort::default(),
         });
         {
             let s = Arc::clone(&session);
@@ -836,7 +963,9 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
         session.run(reader);
         d.unregister(reg);
         session.closed.store(true, Ordering::SeqCst);
-        let _ = lock(&session.writer).shutdown(Shutdown::Both);
+        // A server that is still starting has nobody left to start for.
+        session.abort.cancel();
+        session.conn.hang_up();
         drop(lock(&session.link).take());
         if let Some(l) = lock(&session.live).take() {
             l.server.finish();
@@ -883,42 +1012,57 @@ fn auto_import_loop(d: &Daemon) {
     }
 }
 
+/// Leave the directory of the client that started the daemon: it would stay busy
+/// while the daemon runs, and every server without `cwd` would inherit it.
+/// Sessions say where their servers start (`Spec::session_cwd`); shared ones start here.
+fn leave_start_dir() {
+    let at_home = crate::paths::home().is_ok_and(|h| std::env::set_current_dir(h).is_ok());
+    if !at_home {
+        let _ = std::env::set_current_dir("/");
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let paths = Paths::new()?;
+    leave_start_dir();
     let runtime = paths.runtime_dir();
-    if !runtime.exists() {
+    if fs::symlink_metadata(&runtime).is_err() {
         let mut b = fs::DirBuilder::new();
         b.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
         b.create(&runtime).map_err(|e| e.to_string())?;
     }
-    fs::create_dir_all(&paths.cache_dir).map_err(|e| e.to_string())?;
+    // Also when it was there already: another user may have made it first.
+    crate::paths::check_private_dir(&runtime).map_err(|e| e.to_string())?;
+    crate::paths::private_dir(&paths.cache_dir).map_err(|e| e.to_string())?;
 
-    let lockfile = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&paths.lock)
+    let lockfile = crate::paths::open_private(&paths.lock, OpenOptions::new().create(true).truncate(false).write(true))
         .map_err(|e| format!("{}: {e}", paths.lock.display()))?;
     match lockfile.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Ok(()), // another daemon is running
         Err(fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", paths.lock.display())),
     }
+    // Started in the background by a connector: the log file is ours to rotate.
+    if std::env::var_os("MCP_LAZY_LOG_OWN").is_some() {
+        crate::log::own_file(&paths.log);
+    }
     let listener = Listener::bind(&paths)?;
     log!("listening on {} (servers: {})", listener.describe(&paths), paths.config.display());
 
     let idle = env_secs("MCP_LAZY_DAEMON_IDLE", DEFAULT_DAEMON_IDLE_SECS);
+    let start_timeout = env_secs("MCP_LAZY_START_TIMEOUT", DEFAULT_START_TIMEOUT_SECS).max(Duration::from_secs(1));
     let d = Arc::new(Daemon {
         paths,
         cache: Cache::default(),
         active: Mutex::new((0, Instant::now())),
         update_check: env_secs("MCP_LAZY_UPDATE_CHECK", DEFAULT_UPDATE_CHECK_SECS),
+        start_timeout,
         started: Instant::now(),
         sessions: Mutex::new(BTreeMap::new()),
         next_session: AtomicU64::new(1),
-        shared: Pool::default(),
+        shared: Pool::new(start_timeout),
     });
 
     {

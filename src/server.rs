@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,6 +31,9 @@ pub struct Spec {
     pub lifetime_tool: bool,
     /// One process for every session that uses it (see `shared.rs`).
     pub shared: bool,
+    /// Where to start when `cwd` is not set: the directory of the `connect` or
+    /// `hub` that uses it, as the client would have. Not part of the cache key.
+    pub session_cwd: Option<String>,
 }
 
 pub const DEFAULT_IDLE_SECS: u64 = 1800;
@@ -122,6 +126,15 @@ impl Spec {
     }
 
     pub fn from_json_with(v: &Value, var: &dyn Fn(&str) -> Option<String>) -> Result<Spec, String> {
+        Spec::parse(v, &|s| expand(s, var))
+    }
+
+    /// Parse an entry whose strings are used as written (`mcp-lazy run`).
+    pub fn from_json_literal(v: &Value) -> Result<Spec, String> {
+        Spec::parse(v, &|s| Ok(s.to_string()))
+    }
+
+    fn parse(v: &Value, expand: &dyn Fn(&str) -> Result<String, String>) -> Result<Spec, String> {
         let obj = v.as_object().ok_or("must be an object")?;
         let strings = |key: &str| -> Result<Vec<String>, String> {
             match obj.get(key) {
@@ -137,22 +150,22 @@ impl Spec {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or("`command` (a string) is required")?;
-        let command = expand(command, var).map_err(|e| format!("command: {e}"))?;
+        let command = expand(command).map_err(|e| format!("command: {e}"))?;
         let args = strings("args")?
             .iter()
-            .map(|a| expand(a, var))
+            .map(|a| expand(a))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("args: {e}"))?;
         let mut env = BTreeMap::new();
         if let Some(e) = obj.get("env") {
             for (k, v) in e.as_object().ok_or("`env` must be an object")? {
                 let raw = v.as_str().ok_or("`env` values must be strings")?;
-                env.insert(k.clone(), expand(raw, var).map_err(|e| format!("env {k}: {e}"))?);
+                env.insert(k.clone(), expand(raw).map_err(|e| format!("env {k}: {e}"))?);
             }
         }
         let cwd = match obj.get("cwd") {
             None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(expand(s, var).map_err(|e| format!("cwd: {e}"))?),
+            Some(Value::String(s)) => Some(expand(s).map_err(|e| format!("cwd: {e}"))?),
             Some(_) => return Err("`cwd` must be a string".into()),
         };
         let idle_timeout = match obj.get("idle_timeout") {
@@ -183,7 +196,15 @@ impl Spec {
             base_env: None,
             lifetime_tool,
             shared,
+            session_cwd: None,
         })
+    }
+
+    /// This entry as used by a session started in `dir`. A shared server cannot
+    /// follow one session: without `cwd` it starts in the daemon's directory (home).
+    pub fn for_session(mut self, dir: Option<&str>) -> Spec {
+        self.session_cwd = if self.shared { None } else { dir.map(String::from) };
+        self
     }
 }
 
@@ -217,7 +238,9 @@ pub fn spawn(name: &str, spec: &Spec) -> io::Result<(Server, BufReader<ChildStdo
     cmd.args(&spec.args).envs(&spec.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Its own process group: a signal meant for the daemon does not reach it.
     proc::own_process_group(&mut cmd);
-    if let Some(dir) = &spec.cwd {
+    // The session's directory may be gone by now (a deleted checkout): then the daemon's.
+    let session_dir = spec.session_cwd.as_ref().filter(|d| std::path::Path::new(d).is_dir());
+    if let Some(dir) = spec.cwd.as_ref().or(session_dir) {
         cmd.current_dir(dir);
     }
     let mut child = cmd.spawn()?;
@@ -241,7 +264,7 @@ pub fn spawn(name: &str, spec: &Spec) -> io::Result<(Server, BufReader<ChildStdo
                 if line.is_empty() {
                     continue;
                 }
-                log!("[{name}] {line}");
+                log!("[{name}] {}", crate::log::cap_line(&line));
                 let mut short: String = line.chars().take(STDERR_LINE_MAX).collect();
                 if short.len() < line.len() {
                     short.push('…');
@@ -376,6 +399,10 @@ pub fn hint(what: &str, stderr: &[String]) -> Option<&'static str> {
         Some("a port the server needs is taken; another copy may be running")
     } else if has(&["the server closed its output"]) {
         Some("the server exited during start-up; its stderr above usually says why")
+    } else if has(&["did not answer `initialize`"]) {
+        Some(
+            "the server started but stayed silent: it may be waiting for the network, a login or an answer on its terminal; run its command by hand to see",
+        )
     } else {
         None
     }
@@ -441,20 +468,126 @@ pub fn handshake(server: &mut Server, out: &mut BufReader<ChildStdout>, init_par
     Ok(r.get("result").cloned().unwrap_or(Value::Null))
 }
 
+/// How a start ended. Whoever moves it on from `Pending` first, under the
+/// attempt's lock, decides: the handshake returning, the watchdog (the
+/// deadline passed) or `Abort::cancel` (the clients left).
+#[derive(Clone, Copy, PartialEq)]
+enum Outcome {
+    Pending,
+    Finished,
+    TimedOut,
+    Cancelled,
+}
+
+type Kill = Box<dyn FnOnce() + Send>;
+
+/// One start in progress: how it ended, and the way to kill its server while
+/// `start` is blocked reading the answer to `initialize`.
+struct Attempt {
+    st: Mutex<(Outcome, Option<Kill>)>,
+}
+
+impl Attempt {
+    /// Kill the server, so the blocked read sees its output close. Does
+    /// nothing once the start has ended some other way.
+    fn stop(&self, why: Outcome) {
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        if st.0 == Outcome::Pending {
+            st.0 = why;
+            // Under the lock: `start` reaps the server only after `settle`, so
+            // the kill cannot reach a process that got its id afterwards.
+            if let Some(kill) = st.1.take() {
+                kill();
+            }
+        }
+    }
+
+    /// The handshake returned: from here on nothing kills the server behind
+    /// its owner's back. Says how the start ended.
+    fn settle(&self) -> Outcome {
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        if st.0 == Outcome::Pending {
+            st.0 = Outcome::Finished;
+        }
+        st.1 = None;
+        st.0
+    }
+}
+
+/// Lets another thread give up on the starts of one session, hub server or
+/// shared server when its clients have left: `cancel` kills the server of the
+/// start in progress and makes every later start fail at once.
+#[derive(Default)]
+pub struct Abort {
+    /// Whether it was cancelled, and the start in progress.
+    st: Mutex<(bool, Option<Arc<Attempt>>)>,
+}
+
+impl Abort {
+    pub fn cancel(&self) {
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        st.0 = true;
+        if let Some(a) = st.1.take() {
+            a.stop(Outcome::Cancelled);
+        }
+    }
+
+    fn begin(&self, attempt: &Arc<Attempt>) {
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        if st.0 {
+            attempt.stop(Outcome::Cancelled);
+        } else {
+            st.1 = Some(Arc::clone(attempt));
+        }
+    }
+
+    fn end(&self, attempt: &Arc<Attempt>) {
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        if st.1.as_ref().is_some_and(|a| Arc::ptr_eq(a, attempt)) {
+            st.1 = None;
+        }
+    }
+}
+
 /// Spawn and handshake. Errors carry a hint and the server's last stderr lines.
-pub fn start(name: &str, spec: &Spec, init_params: &Value) -> Result<(Server, BufReader<ChildStdout>, Value), String> {
+/// A server that has not answered `initialize` after `timeout`, or whose start
+/// `abort` cancels meanwhile, is killed with everything it started.
+pub fn start(
+    name: &str,
+    spec: &Spec,
+    init_params: &Value,
+    timeout: Duration,
+    abort: &Abort,
+) -> Result<(Server, BufReader<ChildStdout>, Value), String> {
     let (mut srv, mut out) = spawn(name, spec).map_err(|e| {
         let what = format!("cannot start `{}`: {e}", spec.command);
         explain(&what, &[])
     })?;
-    match handshake(&mut srv, &mut out, init_params) {
-        Ok(init) => Ok((srv, out, init)),
-        Err(e) => {
-            let msg = srv.explain(&e);
-            srv.finish();
-            Err(msg)
-        }
+    let attempt = Arc::new(Attempt { st: Mutex::new((Outcome::Pending, Some(Box::new(srv.killer())))) });
+    abort.begin(&attempt);
+    let (done, watchdog) = mpsc::channel::<()>();
+    {
+        let attempt = Arc::clone(&attempt);
+        thread::spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = watchdog.recv_timeout(timeout) {
+                attempt.stop(Outcome::TimedOut);
+            }
+        });
     }
+    let shook = handshake(&mut srv, &mut out, init_params);
+    drop(done);
+    let outcome = attempt.settle();
+    abort.end(&attempt);
+    let failure = match (outcome, shook) {
+        // Killed, even if the answer arrived just as the deadline passed.
+        (Outcome::TimedOut, _) => format!("the server did not answer `initialize` within {}s", timeout.as_secs()),
+        (Outcome::Cancelled, _) => "the start was cancelled: its client left".to_string(),
+        (_, Ok(init)) => return Ok((srv, out, init)),
+        (_, Err(e)) => e,
+    };
+    let msg = srv.explain(&failure);
+    srv.finish();
+    Err(msg)
 }
 
 #[cfg(test)]
@@ -513,5 +646,49 @@ mod tests {
         let windows = "cannot start `/nonexistent/x`: The system cannot find the path specified. (os error 3)";
         assert!(hint(windows, &[]).unwrap().contains("not found"));
         assert!(hint("cannot start `x`: Access is denied. (os error 5)", &[]).unwrap().contains("permission"));
+    }
+
+    /// An attempt whose kill adds one to the counter.
+    fn attempt(kills: &Arc<Mutex<u32>>) -> Arc<Attempt> {
+        let kills = Arc::clone(kills);
+        let kill: Kill = Box::new(move || *kills.lock().unwrap() += 1);
+        Arc::new(Attempt { st: Mutex::new((Outcome::Pending, Some(kill))) })
+    }
+
+    #[test]
+    fn a_start_ends_one_way_only() {
+        let kills = Arc::new(Mutex::new(0));
+        // The deadline passes first: the server is killed once, whatever comes after.
+        let a = attempt(&kills);
+        a.stop(Outcome::TimedOut);
+        a.stop(Outcome::Cancelled);
+        assert!(a.settle() == Outcome::TimedOut);
+        assert_eq!(*kills.lock().unwrap(), 1);
+        // The handshake returns first: a late watchdog or cancel leaves the server alone.
+        let a = attempt(&kills);
+        assert!(a.settle() == Outcome::Finished);
+        a.stop(Outcome::TimedOut);
+        assert!(a.settle() == Outcome::Finished);
+        assert_eq!(*kills.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn cancel_ends_the_start_in_progress_and_later_ones() {
+        let kills = Arc::new(Mutex::new(0));
+        let abort = Abort::default();
+        // A start that ended is not touched by a later cancel.
+        let ended = attempt(&kills);
+        abort.begin(&ended);
+        assert!(ended.settle() == Outcome::Finished);
+        abort.end(&ended);
+        let running = attempt(&kills);
+        abort.begin(&running);
+        abort.cancel();
+        assert!(running.settle() == Outcome::Cancelled);
+        assert_eq!(*kills.lock().unwrap(), 1);
+        let late = attempt(&kills);
+        abort.begin(&late);
+        assert!(late.settle() == Outcome::Cancelled);
+        assert_eq!(*kills.lock().unwrap(), 2);
     }
 }

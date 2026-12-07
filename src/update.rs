@@ -370,6 +370,9 @@ pub fn install(release: &Release) -> Result<PathBuf, String> {
 
 /// Ask the running daemon to hand over to the new binary.
 pub fn retire_daemon(paths: &Paths) -> &'static str {
+    if transport::refused(paths).is_err() {
+        return "the daemon's runtime directory is not safe to use; `mcp-lazy status` says why";
+    }
     let Ok(mut s) = transport::connect(paths) else { return "no daemon was running" };
     if s.write_all(format!("{}\n", daemon::RETIRE).as_bytes()).is_err() {
         return "the daemon did not answer; it will be replaced after it idles out";
@@ -391,7 +394,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--check" => check = true,
             "--force" => force = true,
             "--version" => {
-                let t = it.next().ok_or("--version needs a tag, like v0.2.0")?;
+                let t = it
+                    .next()
+                    .filter(|t| !t.is_empty() && !t.starts_with("--"))
+                    .ok_or("--version needs a tag, like v0.2.0")?;
                 tag = Some(if t.starts_with('v') { t.clone() } else { format!("v{t}") });
             }
             "-h" | "--help" => {
@@ -436,8 +442,10 @@ fn stamp_file(paths: &Paths) -> PathBuf {
 }
 
 fn record_check(paths: &Paths, latest: &str) -> std::io::Result<()> {
-    fs::create_dir_all(&paths.cache_dir)?;
-    fs::write(stamp_file(paths), json!({"checked": now_secs(), "latest": latest}).to_string())
+    crate::paths::private_dir(&paths.cache_dir)?;
+    let mut f =
+        crate::paths::open_private(&stamp_file(paths), fs::OpenOptions::new().write(true).create(true).truncate(true))?;
+    f.write_all(json!({"checked": now_secs(), "latest": latest}).to_string().as_bytes())
 }
 
 fn flag(name: &str) -> bool {
@@ -445,8 +453,8 @@ fn flag(name: &str) -> bool {
 }
 
 fn note(paths: &Paths, msg: &str) {
-    eprintln!("mcp-lazy: {msg}");
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&paths.log) {
+    let _ = writeln!(std::io::stderr(), "mcp-lazy: {msg}");
+    if let Ok(mut f) = crate::paths::open_private(&paths.log, fs::OpenOptions::new().create(true).append(true)) {
         let _ = writeln!(f, "{} {msg}", now_utc());
     }
 }
@@ -473,13 +481,11 @@ pub fn check_in_background(paths: &Paths) {
     }
     thread::spawn(move || {
         let Ok(paths) = Paths::new() else { return };
-        let _ = fs::create_dir_all(&paths.cache_dir);
-        let Ok(lockfile) = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(paths.cache_dir.join("update-check.lock"))
-        else {
+        let _ = crate::paths::private_dir(&paths.cache_dir);
+        let Ok(lockfile) = crate::paths::open_private(
+            &paths.cache_dir.join("update-check.lock"),
+            fs::OpenOptions::new().create(true).truncate(false).write(true),
+        ) else {
             return;
         };
         if lockfile.try_lock().is_err() || !due(&paths) {
@@ -562,5 +568,15 @@ mod tests {
         assert_eq!(pick_asset(&candidates, &both), Some((arm, b)));
         assert_eq!(pick_asset(&candidates, &old), Some((x64, a.clone())));
         assert_eq!(pick_asset(&candidates, &format!("{a}  mcp-lazy-linux-x86_64\n")), None);
+    }
+
+    #[test]
+    fn version_needs_a_tag() {
+        // Fails while parsing, before any network or file access.
+        for args in [&["--version"][..], &["--version", "--check"]] {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let err = run(&args).err().unwrap();
+            assert!(err.starts_with("--version needs a tag"), "{err}");
+        }
     }
 }

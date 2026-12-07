@@ -17,6 +17,7 @@
 //!   removed or updated server is announced with `notifications/*/list_changed`.
 //!   A removed server that is in the middle of a call finishes it first.
 
+use crate::args::need_value;
 use crate::cache::{LIST_METHODS, valid_name};
 use crate::connect;
 use crate::daemon::{Control, Daemon, id_key, load_all, lock};
@@ -28,7 +29,6 @@ use crate::transport::Stream;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::net::Shutdown;
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -46,6 +46,15 @@ const INTERNAL: &str = "mcp-lazy-hub-int-";
 /// Ids the hub gives to requests a real server sends to the client.
 const FORWARDED: &str = "mcp-lazy-hub-req-";
 const INTERNAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a merged list waits for the running servers, all of them together.
+fn list_timeout() -> Duration {
+    #[cfg(feature = "test-support")]
+    if let Some(ms) = std::env::var("MCP_LAZY_HUB_LIST_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()) {
+        return Duration::from_millis(ms);
+    }
+    INTERNAL_TIMEOUT
+}
 
 const INTRO: &str = "This MCP server (mcp-lazy hub) combines several MCP servers. \
 Every tool and prompt name starts with the name of the server it belongs to and two underscores: \
@@ -90,7 +99,10 @@ fn split_list(s: &str) -> Vec<String> {
 /// `mcp-lazy hub [--only a,b] [--except a,b]`: what the MCP client runs.
 pub fn run(args: &[String]) -> Result<(), String> {
     let sel = Selection::from_args(args)?;
-    connect::run_with(&format!("{HEADER} {}\n", sel.to_json()), "hub")
+    // Older daemons read only `only` and `except` and ignore `cwd`.
+    let mut header = sel.to_json();
+    header["cwd"] = json!(connect::cwd());
+    connect::run_with(&format!("{HEADER} {header}\n"), "hub")
 }
 
 impl Selection {
@@ -103,11 +115,12 @@ impl Selection {
                 Some((f, v)) => (f, Some(v.to_string())),
                 None => (a.as_str(), None),
             };
-            let mut value = || inline.clone().or_else(|| it.next().cloned()).ok_or(format!("{flag} needs a value"));
+            let usage = "usage: mcp-lazy hub [--only a,b] [--except a,b]";
+            let mut value = || need_value(flag, inline.as_ref().or_else(|| it.next()), usage);
             match flag {
                 "--only" => sel.only = Some(split_list(&value()?)),
                 "--except" => sel.except = split_list(&value()?),
-                _ => return Err(format!("unknown argument {a:?}; usage: mcp-lazy hub [--only a,b] [--except a,b]")),
+                _ => return Err(format!("unknown argument {a:?}; {usage}")),
             }
         }
         Ok(sel)
@@ -209,6 +222,8 @@ struct Backend {
     internal: Mutex<HashMap<String, mpsc::Sender<Value>>>,
     /// For a shared server: this hub's attachment, made on its first request.
     link: Mutex<Option<Link>>,
+    /// Ends a start in progress when the client leaves.
+    abort: server::Abort,
 }
 
 /// Hands a shared server's messages for this hub to the hub, as its pump would.
@@ -221,6 +236,14 @@ impl Sink for HubSink {
     fn receive(&self, m: Value) {
         if let (Some(hub), Some(b)) = (self.hub.upgrade(), self.b.upgrade()) {
             hub.on_server_message(&b, m, None);
+        }
+    }
+
+    fn disconnect(&self) {
+        if let Some(hub) = self.hub.upgrade() {
+            hub.closed.store(true, Ordering::SeqCst);
+            // Not through `writer`: the write that is stuck holds its lock.
+            hub.conn.hang_up();
         }
     }
 }
@@ -242,6 +265,7 @@ impl Backend {
             generation: AtomicU64::new(0),
             internal: Mutex::new(HashMap::new()),
             link: Mutex::new(None),
+            abort: server::Abort::default(),
         }
     }
 
@@ -272,7 +296,11 @@ impl Backend {
 struct Hub {
     d: Arc<Daemon>,
     sel: Selection,
+    /// The hub connector's working directory, for servers without `cwd`.
+    cwd: Option<String>,
     writer: Mutex<Stream>,
+    /// The same connection, to close it while a write to it is stuck.
+    conn: Stream,
     closed: AtomicBool,
     init_params: Mutex<Option<Value>>,
     backends: Mutex<BTreeMap<String, Arc<Backend>>>,
@@ -285,12 +313,21 @@ struct Hub {
     sync_lock: Mutex<()>,
 }
 
-pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<Stream>, writer: Stream) {
+pub fn serve(d: Arc<Daemon>, sel: Selection, cwd: Option<String>, reader: BufReader<Stream>, writer: Stream) {
     log!("hub: new session ({})", sel.to_json());
+    let conn = match writer.try_clone() {
+        Ok(c) => c,
+        Err(e) => {
+            log!("hub: {e}");
+            return;
+        }
+    };
     let hub = Arc::new(Hub {
         d,
         sel,
+        cwd,
         writer: Mutex::new(writer),
+        conn,
         closed: AtomicBool::new(false),
         init_params: Mutex::new(None),
         backends: Mutex::new(BTreeMap::new()),
@@ -309,9 +346,13 @@ pub fn serve(d: Arc<Daemon>, sel: Selection, reader: BufReader<Stream>, writer: 
     hub.run(reader);
     hub.d.unregister(reg);
     hub.closed.store(true, Ordering::SeqCst);
-    let _ = lock(&hub.writer).shutdown(Shutdown::Both);
+    hub.conn.hang_up();
     let all: Vec<Arc<Backend>> = lock(&hub.backends).values().cloned().collect();
     for b in all {
+        // A server that is still starting has nobody left to start for.
+        b.abort.cancel();
+        // Lists still waiting for this server stop waiting.
+        lock(&b.internal).clear();
         drop(lock(&b.link).take());
         let live = lock(&b.st).live.take();
         if let Some(l) = live {
@@ -393,6 +434,7 @@ impl Hub {
 
     fn status_json(&self) -> Value {
         let backends: Vec<Arc<Backend>> = lock(&self.backends).values().cloned().collect();
+        let params = lock(&self.init_params).clone();
         let servers: Vec<Value> = backends
             .iter()
             .map(|b| {
@@ -402,7 +444,13 @@ impl Hub {
                     (Some(v), _) => v,
                     (None, Some(l)) => crate::daemon::server_status(l.server.pid(), l.last, l.in_flight.len()),
                     (None, None) if st.starting => json!({"state": "starting"}),
-                    (None, None) => json!({"state": "sleeping"}),
+                    (None, None) => {
+                        let d = &self.d;
+                        match params.as_ref().and_then(|p| d.cache.failure(&d.paths.cache_dir, &b.name, &st.spec, p)) {
+                            Some(f) => json!({"state": "failed", "error": f.error}),
+                            None => json!({"state": "sleeping"}),
+                        }
+                    }
                 };
                 v["name"] = json!(b.name);
                 v["shared"] = json!(st.spec.shared);
@@ -533,7 +581,7 @@ impl Hub {
     fn start(self: Arc<Self>, b: Arc<Backend>) {
         let params = lock(&self.init_params).clone().unwrap_or_else(|| json!({}));
         let spec = lock(&b.st).spec.clone();
-        let started = server::start(&b.name, &spec, &params);
+        let started = server::start(&b.name, &spec, &params, self.d.start_timeout, &b.abort);
         match started {
             Ok((srv, out, init)) => {
                 let generation = b.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -546,6 +594,14 @@ impl Hub {
                     let _ = live.server.send(&msg);
                 }
                 let mut st = lock(&b.st);
+                if self.closed.load(Ordering::SeqCst) {
+                    // The client left while it was starting.
+                    st.starting = false;
+                    st.queue.clear();
+                    drop(st);
+                    live.server.finish();
+                    return;
+                }
                 for (raw, track) in std::mem::take(&mut st.queue) {
                     if let Some(k) = track {
                         live.in_flight.insert(k);
@@ -665,8 +721,11 @@ impl Hub {
         }
     }
 
-    /// Ask a running server something on the hub's own account.
-    fn internal(&self, b: &Backend, method: &str, params: Value) -> Option<Value> {
+    /// Ask a running server something on the hub's own account, waiting until `deadline`.
+    fn internal(&self, b: &Backend, method: &str, params: Value, deadline: Instant) -> Option<Value> {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let id = self.new_id(INTERNAL);
         let key = id_key(&Value::String(id.clone()));
         let (tx, rx) = mpsc::channel();
@@ -684,14 +743,15 @@ impl Hub {
                 None => false,
             }
         };
-        let answer = if sent { rx.recv_timeout(INTERNAL_TIMEOUT).ok() } else { None };
+        // Disconnected (the session ended, see `serve`) also ends the wait.
+        let answer = if sent { rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok() } else { None };
         lock(&b.internal).remove(&key);
         answer?.get("result").cloned()
     }
 
     /// One server's items for a list method: from the running server if there
     /// is one (its list may have changed), else from the cache.
-    fn items(&self, b: &Backend, method: &str, field: &str) -> Vec<Value> {
+    fn items(&self, b: &Backend, method: &str, field: &str, deadline: Instant) -> Vec<Value> {
         let lists = b.lists();
         let Some(cached) = lists.get(method) else { return Vec::new() };
         if b.is_live() {
@@ -700,7 +760,7 @@ impl Hub {
             let mut ok = false;
             for _ in 0..100 {
                 let params = cursor.as_ref().map_or_else(|| json!({}), |c| json!({ "cursor": c }));
-                let Some(r) = self.internal(b, method, params) else { break };
+                let Some(r) = self.internal(b, method, params, deadline) else { break };
                 items.extend(r.get(field).and_then(Value::as_array).cloned().unwrap_or_default());
                 cursor = r.get("nextCursor").filter(|c| !c.is_null()).cloned();
                 if cursor.is_none() {
@@ -717,9 +777,16 @@ impl Hub {
 
     fn merged(&self, method: &str) -> Value {
         let field = LIST_METHODS.iter().find(|(m, _, _)| *m == method).map(|(_, _, f)| *f).unwrap_or("tools");
+        let deadline = Instant::now() + list_timeout();
+        let active = self.active();
+        // Every server at once, under one deadline: a busy one does not hold up the others.
+        let lists: Vec<Vec<Value>> = thread::scope(|s| {
+            let asks: Vec<_> = active.iter().map(|b| s.spawn(move || self.items(b, method, field, deadline))).collect();
+            asks.into_iter().map(|a| a.join().unwrap_or_default()).collect()
+        });
         let mut all = Vec::new();
-        for b in self.active() {
-            all.extend(self.items(&b, method, field).into_iter().map(|i| prefix_item(&b.prefix, method, i)));
+        for (b, items) in active.iter().zip(lists) {
+            all.extend(items.into_iter().map(|i| prefix_item(&b.prefix, method, i)));
         }
         if method == "tools/list" {
             let servers = self.lifetime_servers();
@@ -731,8 +798,9 @@ impl Hub {
     }
 
     /// Bring the servers in line with servers.json. Returns the list_changed
-    /// notifications the client should get.
-    fn sync(&self) -> Result<Vec<&'static str>, String> {
+    /// notifications the client should get. `periodic`: no client asked, so a
+    /// server that failed to start may be left alone for a while.
+    fn sync(&self, periodic: bool) -> Result<Vec<&'static str>, String> {
         let _one_at_a_time = lock(&self.sync_lock);
         let params = lock(&self.init_params).clone().ok_or("not initialized")?;
         let all = load_all(&self.d.paths)?;
@@ -748,7 +816,7 @@ impl Hub {
             }
             match Spec::from_json(v) {
                 Ok(s) => {
-                    wanted.insert(name.clone(), Some(s));
+                    wanted.insert(name.clone(), Some(s.for_session(self.cwd.as_deref())));
                 }
                 Err(e) => {
                     log!("hub: {name}: {e}");
@@ -833,7 +901,11 @@ impl Hub {
                 let d = Arc::clone(&self.d);
                 let params = params.clone();
                 thread::spawn(move || {
-                    let r = d.cache.load(&d.paths.cache_dir, &b.name, &spec, &params);
+                    let r = if periodic {
+                        d.cache.refresh(&d.paths.cache_dir, &b.name, &spec, &params, d.update_check)
+                    } else {
+                        d.cache.load(&d.paths.cache_dir, &b.name, &spec, &params).map(Some)
+                    };
                     (b, r)
                 })
             })
@@ -841,7 +913,8 @@ impl Hub {
         for h in loads {
             let Ok((b, r)) = h.join() else { continue };
             match r {
-                Ok(v) => lock(&b.st).cached = Some(v),
+                Ok(Some(v)) => lock(&b.st).cached = Some(v),
+                Ok(None) => {}
                 Err(e) => log!("hub: {}: {e}", b.name),
             }
         }
@@ -869,7 +942,7 @@ impl Hub {
 
     fn initialize(&self, id: Option<Value>, params: Value) {
         *lock(&self.init_params) = Some(params.clone());
-        if let Err(e) = self.sync() {
+        if let Err(e) = self.sync(false) {
             log!("hub: {e}");
             if let Some(id) = &id {
                 self.reply_error(id, -32603, &format!("mcp-lazy hub: {e}"));
@@ -975,7 +1048,7 @@ or to stop it when you are done (stop).",
             }
             if last_check.elapsed() >= self.d.update_check && lock(&self.init_params).is_some() {
                 last_check = Instant::now();
-                match self.sync() {
+                match self.sync(true) {
                     Ok(notes) => {
                         for n in notes {
                             log!("hub: lists changed, sending {n}");
@@ -1047,7 +1120,9 @@ or to stop it when you are done (stop).",
                 if msg.pointer("/params/cursor").is_some_and(|c| !c.is_null()) {
                     self.reply_error(&id, -32602, "Invalid cursor: the hub returns whole lists");
                 } else {
-                    self.reply(&id, self.merged(&method));
+                    // Running servers may take a while to answer: keep reading the client meanwhile.
+                    let hub = Arc::clone(self);
+                    thread::spawn(move || hub.reply(&id, hub.merged(&method)));
                 }
                 continue;
             }
@@ -1126,5 +1201,17 @@ mod tests {
         let all = Selection::from_header(" {\"only\":null,\"except\":[]}\n").unwrap();
         assert!(all.wants("anything"));
         assert_eq!(Selection::from_header("").unwrap(), Selection::default());
+    }
+
+    #[test]
+    fn selection_options_need_a_value() {
+        let from = |args: &[&str]| Selection::from_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(from(&["--only"]).err().unwrap().starts_with("--only needs a value"));
+        assert!(from(&["--only", "--except", "x"]).err().unwrap().starts_with("--only needs a value"));
+        assert!(from(&["--only="]).err().unwrap().starts_with("--only needs a value"));
+        assert!(from(&["--except", "--only=a"]).err().unwrap().starts_with("--except needs a value"));
+        assert!(from(&["--except", ""]).err().unwrap().starts_with("--except needs a value"));
+        assert!(from(&["--only", "a", "--except", "b"]).is_ok());
+        assert!(from(&["--only=a", "--except=b"]).is_ok());
     }
 }

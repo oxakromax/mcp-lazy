@@ -102,16 +102,22 @@ mcp-lazy status
 
 ```
 MCP client ──stdio──▶ mcp-lazy connect NAME ──local socket──▶ mcp-lazy daemon ──stdio──▶ real server
-(Claude Code,         (one per server entry,                 (one per user,            (one per session,
- Codex, opencode)      ~2.7 MB, single binary)                shared by all clients)     only while used)
+(Claude Code,         (one per server entry,                 (one per user and         (one per session,
+ Codex, opencode)      ~2.7 MB, single binary)                servers.json, shared       only while used)
+                                                              by all clients)
 ```
 
 - `mcp-lazy connect NAME` is what the client runs. It forwards stdin/stdout to
   the daemon, starting the daemon if needed. On Linux and macOS that is a Unix
   socket (`$XDG_RUNTIME_DIR/mcp-lazy.sock`); on Windows, a loopback TCP port
-  guarded by a per-user token (see [Security](#security)).
+  guarded by a per-user token (see [Security](#security)). A client that uses
+  another `servers.json` (`MCP_LAZY_CONFIG`, or `XDG_CONFIG_HOME`) gets a daemon
+  of its own, at `mcp-lazy-HASH.sock`, so it is never served from someone
+  else's file.
 - `mcp-lazy daemon` reads `servers.json`, keeps the cache, starts and stops the
-  real servers, and exits 10 minutes after its last connection closes.
+  real servers, and exits 10 minutes after its last connection closes. It runs
+  in your home directory; a server without `cwd` starts in the directory of the
+  session that uses it.
 - Each client session gets its own real server process, so open documents and
   other state are never shared between sessions, unless you mark a server
   [`shared`](#shared-servers).
@@ -120,12 +126,17 @@ MCP client ──stdio──▶ mcp-lazy connect NAME ──local socket──�
 
 ### The cache
 
-`~/.cache/mcp-lazy/NAME-HASH.json` holds the server's `initialize` result and its
-list answers. The hash covers the command, arguments, environment, working
-directory, the protocol version the client asked for, and the modification time
-and size of the executable and of every `key_files` entry. When any of these
-changes, the server is probed once (started, asked for its lists, stopped). An
-open session whose server is not running sees the change within 30 seconds.
+`~/.cache/mcp-lazy/NAME-HASH-PROTOCOL.json` holds the server's `initialize` result
+and its list answers. The first hash covers the command, arguments, environment,
+`cwd` (not the session's own directory: sessions from any project share one
+entry), and the modification time and size of the executable and of every
+`key_files` entry; the second, the protocol version the client asked for, so
+clients that speak different versions each keep their own entry. When any of these
+changes, the server is probed once (started, asked for its lists, stopped), and
+the entries for its old settings are removed. An open session whose server is not
+running sees the change within 30 seconds. A server that fails to start is not probed again
+by these checks for 30 seconds, then 1, 2, 4 minutes and so on (at most 30); a new
+session, a call that needs the server, and `mcp-lazy warmup` try again at once.
 
 ## Install
 
@@ -204,6 +215,10 @@ networks; it is sent only to `api.github.com`.
 | Linux, macOS | `$XDG_CONFIG_HOME/mcp-lazy/servers.json` (usually `~/.config/mcp-lazy/servers.json`) |
 | Windows | `%APPDATA%\mcp-lazy\servers.json` |
 
+or wherever `MCP_LAZY_CONFIG` says. Clients may use different files: each file
+gets its own daemon, and `status`, `keep`, `stop` and `update` act on the daemon
+of the file they would use themselves.
+
 Any stdio MCP server works: whatever you would put in your client's `command` and
 `args` goes here instead.
 
@@ -231,7 +246,8 @@ Any stdio MCP server works: whatever you would put in your client's `command` an
 
 | field | meaning |
 |---|---|
-| `command`, `args`, `env`, `cwd` | how to start the real server |
+| `command`, `args`, `env` | how to start the real server |
+| `cwd` | the directory it starts in. Without it, a server starts where the client session that uses it was opened (the directory the client ran `mcp-lazy connect` or `hub` in), as the client itself would have started it; a [`shared`](#shared-servers) server, which serves sessions from anywhere, starts in your home directory |
 | `key_files` | extra files whose change means "the server was updated", for when the command itself does not change (a wrapper script, a launcher, an install record) |
 | `idle_timeout` | seconds without traffic before the real server is stopped; default `1800`; `0` keeps it until the session ends |
 | `lifetime_tool` | adds the [`mcp_lazy_lifetime`](#server-lifetime) tool, so the agent can keep this server up longer or stop it when done; default `true`, `false` leaves it out |
@@ -291,10 +307,14 @@ JSON paths.
 servers under `mcpServers` with `command`, `args` and `env` (Claude Desktop's
 `claude_desktop_config.json`, Cline's `cline_mcp_settings.json`, Kiro's
 `~/.kiro/settings/mcp.json`, ...) can be imported with `import cursor --file PATH`.
-`--only a,b` and `--except a,b` pick servers. Remote (http/sse) and disabled
+`--only a,b` and `--except a,b` pick servers (a missing or empty value, or one that
+starts with `--`, is a usage error). Remote (http/sse) and disabled
 servers are left alone, and so are the client's own per-server settings (Gemini's
 `trust` and `timeout`, opencode's `enabled`, `disabledTools`, `autoApprove`, ...).
-Gemini's `$VAR` and the editors' `${env:VAR}` become `${VAR}`. An editor entry that
+Gemini's `$VAR`, the editors' `${env:VAR}` and opencode's `{env:VAR}` become `${VAR}`
+(opencode's `{file:path}` already means the same; a literal `${` in an opencode entry
+is written `$${`, since opencode does not expand it; an opencode entry with `${env:`,
+which opencode reads as a `$` before the variable, is skipped and says why). An editor entry that
 uses a variable only the editor can fill in (`${input:...}`, `${workspaceFolder}`,
 `${userHome}`) or an `envFile` is skipped and says why. A file with comments or
 trailing commas is not touched: mcp-lazy would lose them when it rewrites it. A
@@ -303,8 +323,13 @@ two clients can share one entry. If the file already has an `mcp-lazy hub`
 entry, a server that hub offers is moved to `servers.json` and its entry is
 removed instead of rewritten (`move  NAME: ... (served by hub)`), so its tools
 are not listed twice. Key order and everything else in the file stay
-as they were; a timestamped backup is kept next to it. Restart the client's
-sessions afterwards.
+as they were; a timestamped backup is kept next to it. If the client's file is a
+symbolic link (dotfiles managed with stow or chezmoi), it stays a link: the file it
+points to is the one rewritten, and the backup goes next to the link. A link that
+leads nowhere is refused. `servers.json`, `settings.json` and the backups are
+created readable only by you (`0600`, in a `0700` directory), since they hold the
+tokens moved out of the client's file; the client's own file keeps its permissions.
+Restart the client's sessions afterwards.
 
 ### 3. Optional: import new servers automatically
 
@@ -318,7 +343,9 @@ mcp-lazy auto-import off
 While the daemon runs, it watches those clients' files. When one changes and has
 a new stdio server (`claude mcp add ...`, an edit by hand), the server is moved to
 `servers.json` and the entry pointed at mcp-lazy within about 15 seconds. The
-setting lives in `~/.config/mcp-lazy/settings.json`.
+setting lives in `~/.config/mcp-lazy/settings.json` (next to `servers.json`: with
+another `MCP_LAZY_CONFIG`, that file's daemon reads the `settings.json` beside it
+and moves servers into that file).
 
 Things to keep in mind:
 
@@ -465,8 +492,12 @@ client started the daemon; in an editor prefer `{file:...}` for secrets.
 server, the way the client would have started it, so servers that read
 `GITHUB_TOKEN` from the client's `env` block or work on "the current project"
 keep working. The cache entry depends on the command, its arguments and the
-working directory, not on the environment. Updates are noticed as for `connect`,
+working directory, not on the environment. The command and its arguments are passed
+exactly as given: `${...}` and `{file:...}` are not expanded (only `servers.json`
+entries are). Updates are noticed as for `connect`,
 but there is no `servers.json` entry to change: edit the client's config instead.
+(`connect` and `hub` pass the working directory too, for entries without `cwd`,
+but not the environment, and their cache entry does not depend on it.)
 
 **`status`** looks like this:
 
@@ -477,10 +508,18 @@ KIND     SERVER                         STATE     PID     MEMORY    IDLE    CALL
 connect  gridcraft                      running   51022   9.4 MB    1m 12s  0
 run      run-npx-7a58e8d6 (npx -y ...)  running   51190   86.2 MB   12s     1
 connect  effectcraft                    sleeping  -       -         -       -
+hub      aws-mcp                        failed    -       -         -       -
 ...
+
+aws-mcp: initialize failed: {"code":-32603,"message":"You must specify a region."}
 
 2 of 14 servers running, 95.6 MB in total.
 ```
+
+A server is `running`, `sleeping` (not running; the next call starts it),
+`starting` (a call is waiting for it to answer `initialize`), or `failed`: it
+could not be started and asked for its lists, so the client gets none of its
+tools; the last error is shown under the table (`"error"` in `status --json`).
 
 Memory includes the server's child processes (an `npx` server is mostly its
 `node` child). It is read from `/proc`, so it shows `-` on systems without it.
@@ -539,6 +578,9 @@ under `mcpServers`; VS Code: the same under `servers`, with `"type": "stdio"`.)
   removed server that is answering a call finishes it first.
 - Lists are returned whole (no pagination). While a server runs, its part of a
   list is asked from it, so servers whose tools change at run time stay correct.
+  The running servers are asked all at once; one busy with a long call holds up
+  only that list, for at most 30 seconds, after which its cached part is used.
+  Other requests keep being answered meanwhile.
 - Requests a server sends to the client (sampling, roots, elicitation) get a hub
   id, so two servers cannot clash, and the answer goes back to the right server.
 
@@ -611,13 +653,21 @@ With five sessions open, that is one process instead of five.
   better left unshared.
 - **Notifications:** `notifications/resources/updated` goes to the sessions
   subscribed to that resource (the server hears the first `subscribe` and the
-  last `unsubscribe`); list changes and log messages go to every session.
+  last `unsubscribe`, and a process started again after a stop is subscribed
+  to what the sessions still hold); list changes and log messages go to every
+  session.
 - **Lifetime:** the process starts on the first call of any session and stops
   after `idle_timeout` without calls from any of them, or right away when the
   last session using it closes. `mcp_lazy_lifetime stop` and `mcp-lazy stop` are
   refused while other sessions use it; `extend` keeps it up for all.
+- **Working directory:** a shared server cannot follow one session's project,
+  so without `cwd` it starts in your home directory. Set `cwd` if it reads or
+  writes files relative to where it runs.
 - **One process at a time per server**: a stdio server usually handles one
   request after another, so a slow call from one session makes the others wait.
+- **A session that stops reading** (a suspended or hung client) does not hold
+  up the others: what the server sends it waits in memory, and once more than
+  32 MiB wait (`MCP_LAZY_SHARED_QUEUE_MB`) that session is disconnected.
 - Sessions share a process only when the server's settings and the MCP protocol
   version their client asked for are the same. After a change to servers.json,
   each session moves to a new process once it has no call in progress; the old
@@ -639,6 +689,12 @@ With five sessions open, that is one process instead of five.
   later is killed. "Whatever is left" includes the processes a launcher such as
   `npx` or `uvx` started: on Linux and macOS the server's process group, on
   Windows a job object. The idle timer stops a server the same way.
+- **A server that never answers is given up on.** A real server gets 90 seconds
+  (`MCP_LAZY_START_TIMEOUT`) to answer `initialize`. After that it is killed,
+  with what it started, and the calls that waited for it fail with an error that
+  says so and shows its last stderr lines; the next call starts it again.
+  Meanwhile the session still answers `ping` and the cached lists, and a client
+  that leaves ends the start at once.
 - **With `connect`, a new server needs a new session.** Clients open one
   connection per configured entry when a session starts, and a proxy cannot make
   them open another. The hub avoids this at the cost of prefixed names.
@@ -652,10 +708,22 @@ With five sessions open, that is one process instead of five.
 Everything runs as your user, and only your user can talk to the daemon:
 
 - **Linux, macOS:** the socket is created with mode `0600` inside
-  `$XDG_RUNTIME_DIR` (or a `0700` folder in the temp dir).
+  `$XDG_RUNTIME_DIR`, or, when that is not set, in `mcp-lazy-$USER` in the temp
+  dir, which the daemon creates with mode `0700`. Before using that directory,
+  the daemon and every command that talks to it (`connect`, `run`, `hub`,
+  `status`, `keep`, `stop`, and `update` when it hands over) check that it is a
+  real directory (not a symlink), owned by you and not writable by anyone else,
+  and that the socket is yours; otherwise they stop with an error and send
+  nothing. That stops another user who created `/tmp/mcp-lazy-$USER` first from
+  putting their own socket in its place. Remove such a directory, or set
+  `XDG_RUNTIME_DIR` to one of your own.
+- **Files:** the cache directory (`~/.cache/mcp-lazy`) is made `0700`, and the
+  cache files and `daemon.log`, which hold tool lists and the servers' stderr,
+  `0600`, including those left by older versions.
 - **Windows:** the daemon listens on `127.0.0.1` on a port the system picks and
-  writes `PORT TOKEN` to `%LOCALAPPDATA%\mcp-lazy\run\mcp-lazy.endpoint`, a
-  folder only you (and administrators) can read. Every connection must send that
+  writes `PORT TOKEN` to `%LOCALAPPDATA%\mcp-lazy\run\mcp-lazy.endpoint`
+  (`mcp-lazy-HASH.endpoint` for another `servers.json`), a folder only you (and
+  administrators) can read. Every connection must send that
   random 256-bit token first, or it is dropped. Other users of the machine can
   see the port but cannot use it.
 - **Updates** trust the release key built into the binary, not the download
@@ -665,8 +733,11 @@ Everything runs as your user, and only your user can talk to the daemon:
 
 **Where is the log?** `~/.cache/mcp-lazy/daemon.log` (on Windows
 `%LOCALAPPDATA%\mcp-lazy\daemon.log`) has the daemon's messages
-and every server's stderr. When the daemon starts and the log is over 5 MB, it is
-moved to `daemon.log.1`.
+and every server's stderr (a line over 4 KiB is cut). When the log is over 5 MB,
+at daemon start or while the daemon runs, it is moved to `daemon.log.1`. A write
+error on the log (a full disk) is ignored, never fatal. The daemons of different
+`servers.json` files share it; each one's `listening on ... (servers: FILE)` line
+says which file it serves.
 
 **A server fails to connect.** The client shows mcp-lazy's error, with a likely
 cause and the server's last stderr lines. `mcp-lazy warmup NAME` shows the same
@@ -683,11 +754,13 @@ pkill -f 'mcp-lazy daemon'                                   # Linux, macOS
 Get-Process mcp-lazy | Stop-Process                          # Windows (PowerShell)
 ```
 
-An old daemon does not know `hub` and closes such connections.
+An old daemon does not know `hub` and closes such connections. One from 0.5.0 or
+earlier runs servers without `cwd` in the directory it was started from,
+whichever session uses them.
 
 **The connection takes 15 seconds and then fails.** On Linux and macOS, the socket
-path (`$XDG_RUNTIME_DIR/mcp-lazy.sock`) must be shorter than 108 bytes (104 on
-macOS). Point `XDG_RUNTIME_DIR` at a shorter directory. On Windows, check that
+path (`$XDG_RUNTIME_DIR/mcp-lazy.sock`, or `mcp-lazy-HASH.sock` with another
+`servers.json`) must be shorter than 108 bytes (104 on macOS). Point `XDG_RUNTIME_DIR` at a shorter directory. On Windows, check that
 nothing blocks connections to `127.0.0.1`.
 
 **The tool list is out of date.** See the note on package runners under
@@ -713,10 +786,12 @@ On Windows: `Get-Process mcp-lazy | Stop-Process`, then optionally remove
 
 | variable | default | |
 |---|---|---|
-| `MCP_LAZY_CONFIG` | `$XDG_CONFIG_HOME/mcp-lazy/servers.json` | server definitions |
+| `MCP_LAZY_CONFIG` | `$XDG_CONFIG_HOME/mcp-lazy/servers.json` | server definitions; a file other than the default (also through `XDG_CONFIG_HOME`) gets a daemon of its own, so clients with different files never mix |
 | `MCP_LAZY_DAEMON_IDLE` | `600` | seconds the daemon stays up with no connections |
 | `MCP_LAZY_UPDATE_CHECK` | `30` | seconds between checks for updated servers, per session |
+| `MCP_LAZY_START_TIMEOUT` | `90` | seconds a real server gets to answer `initialize` before it is killed and the calls waiting for it fail |
 | `MCP_LAZY_AUTO_IMPORT_CHECK` | `15` | seconds between checks of the clients' files for auto-import |
+| `MCP_LAZY_SHARED_QUEUE_MB` | `32` | MiB a [shared server](#shared-servers) may have waiting for one session before that session is disconnected as not reading |
 | `MCP_LAZY_NO_UPDATE_CHECK` | unset | `1` turns off the daily check for a new mcp-lazy release |
 | `MCP_LAZY_AUTO_UPDATE` | unset | `1` installs a new release by itself instead of only saying so |
 | `MCP_LAZY_TRANSPORT` | `unix` (Windows: `tcp`) | `tcp` uses the Windows transport on Linux/macOS too (for testing) |
@@ -735,6 +810,7 @@ servers, `status`, `warmup`, the lifetime tool, `keep`/`stop`, importing from
 Gemini CLI, opencode, Cursor and VS Code, and auto-import; and, for the hub, routing by prefix, each server
 starting on its own first call, prompt and resource prefixes, `--only`/`--except`,
 and servers added and removed while a session is open;
+servers starting in their session's directory, one daemon per `servers.json`,
 both transports, the daemon hand-over, and `mcp-lazy update` against a local fake
 release signed with a test key (good, forged and replayed signatures). CI runs
 `cargo fmt --check`, `cargo clippy` and the tests on Linux, macOS and Windows,

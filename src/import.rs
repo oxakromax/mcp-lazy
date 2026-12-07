@@ -11,6 +11,7 @@
 //! quietly, keeping one rolling backup, and only writing the client's file if
 //! nobody changed it while mcp-lazy was working on it.
 
+use crate::args::need_value;
 use crate::cache::valid_name;
 use crate::hub::Selection;
 use crate::log::now_utc;
@@ -18,7 +19,9 @@ use crate::paths::Paths;
 use serde_json::{Map, Value, json};
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Client {
@@ -158,6 +161,36 @@ fn braces(s: &str) -> String {
     out
 }
 
+/// opencode's `{env:NAME}` becomes `${NAME}`. opencode takes `${` literally, which mcp-lazy
+/// would expand, so it is escaped (`$${`). `{file:path}` means the same in both.
+fn opencode_vars(s: &str) -> String {
+    let s = s.replace("${", "$${");
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find("{env:") {
+        let after = &rest[i + 5..];
+        match after.split_once('}') {
+            Some((name, tail)) if is_var_name(name) => {
+                out.push_str(&rest[..i]);
+                out.push_str("${");
+                out.push_str(name);
+                out.push('}');
+                rest = tail;
+            }
+            _ => {
+                out.push_str(&rest[..i + 5]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_var_name(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !s.as_bytes()[0].is_ascii_digit()
+}
+
 /// `${env:NAME}` (Cursor, VS Code, Windsurf) becomes mcp-lazy's `${NAME}`.
 fn env_braces(s: &str) -> String {
     s.replace("${env:", "${")
@@ -230,7 +263,19 @@ fn read_entry(client: Client, entry: &Value) -> Result<Found, String> {
             let (first, rest) = cmd.split_first().ok_or("empty `command`")?;
             let command = first.as_str().ok_or("`command` must hold strings")?;
             let env = obj.get("environment").or_else(|| obj.get("env"));
-            Ok(Found { command: command.into(), args: rest.to_vec(), env: env_map(env, &same), cwd: None })
+            let texts = cmd.iter().chain(env.and_then(Value::as_object).into_iter().flat_map(Map::values));
+            if texts.filter_map(Value::as_str).any(|t| t.contains("${env:")) {
+                return Err("has `${env:...}`, which opencode reads as a `$` before the variable; mcp-lazy cannot \
+                            express that"
+                    .into());
+            }
+            let args = rest.iter().map(|x| x.as_str().map(|s| json!(opencode_vars(s))).unwrap_or_else(|| x.clone()));
+            Ok(Found {
+                command: opencode_vars(command),
+                args: args.collect(),
+                env: env_map(env, &opencode_vars),
+                cwd: None,
+            })
         }
         Client::Cursor | Client::Vscode | Client::Antigravity | Client::Windsurf => {
             let kind = obj.get("type").and_then(Value::as_str).unwrap_or("stdio");
@@ -331,19 +376,108 @@ fn read_json(path: &Path) -> Result<Value, String> {
     })
 }
 
+/// mcp-lazy's own file (servers.json, settings.json, a backup): always 0600 on Unix,
+/// in a 0700 directory when mcp-lazy has to create it.
 pub fn write_json(path: &Path, v: &Value) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
+    write_atomic(path, json_text(v)?.as_bytes(), true)
+}
+
+/// A client's config: it keeps the permissions it had (~/.claude.json is 0600).
+fn write_client_json(path: &Path, v: &Value) -> Result<(), String> {
+    write_atomic(path, json_text(v)?.as_bytes(), false)
+}
+
+fn json_text(v: &Value) -> Result<String, String> {
     let mut text = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
     text.push('\n');
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    if let Ok(m) = fs::metadata(path) {
-        // Keep the original's permissions (~/.claude.json is 0600).
-        let _ = fs::set_permissions(&tmp, m.permissions());
+    Ok(text)
+}
+
+/// Where a write must land: the file a symbolic link points to (dotfiles managed with
+/// stow or chezmoi), so that renaming over it does not replace the link. A link that
+/// leads nowhere is an error: writing would create a file somewhere unexpected.
+fn resolve(path: &Path) -> Result<PathBuf, String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path).map_err(|e| {
+            format!("{}: a symbolic link that does not lead to a file ({e}); fix or remove the link", path.display())
+        }),
+        _ => Ok(path.to_path_buf()),
     }
-    fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Copy a file as one of mcp-lazy's own (0600), whatever mode the original has.
+fn backup_file(from: &Path, to: &Path) -> Result<(), String> {
+    let bytes = fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    write_atomic(to, &bytes, true)
+}
+
+/// Create a missing directory 0700 (its own parents get the default mode).
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() || dir.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    #[cfg(unix)]
+    let created = std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(dir);
+    #[cfg(not(unix))]
+    let created = fs::create_dir(dir);
+    match created {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(format!("{}: {e}", dir.display())),
+        _ => Ok(()),
+    }
+}
+
+/// The temporary file next to `path`, created 0600 from the start so that no
+/// secret is ever readable by others, even for a moment.
+fn create_temp(path: &Path) -> Result<(fs::File, PathBuf), String> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let mut attempts = 0;
+    loop {
+        let tmp = path.with_extension(format!("tmp{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut open = fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        match open.open(&tmp) {
+            Ok(f) => return Ok((f, tmp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 3 => attempts += 1,
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        }
+    }
+}
+
+/// Write a temporary file and rename it over `path`, so readers never see half a file.
+/// `private` files end up 0600; the others keep the permissions of the file they replace.
+fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<(), String> {
+    let path = &resolve(path)?;
+    if let Some(dir) = path.parent() {
+        if private {
+            create_private_dir(dir)?;
+        } else {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+    }
+    let (mut file, tmp) = create_temp(path)?;
+    let done = (|| {
+        file.write_all(bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        if !private && let Ok(m) = fs::metadata(path) {
+            let _ = file.set_permissions(m.permissions());
+        }
+        // The creation mode is cut by the umask; a private file is exactly 0600.
+        #[cfg(unix)]
+        if private {
+            file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        }
+        drop(file);
+        fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    })();
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// When a file last changed, and its size: enough to notice that someone rewrote it.
@@ -388,6 +522,9 @@ fn import_once(client: Client, opts: &Options, path: &Path) -> Result<Option<Rep
     };
     let paths = Paths::new()?;
     let exe = env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
+    // Fail on a link that leads nowhere before anything is written, backup included.
+    resolve(path)?;
+    resolve(&paths.config)?;
     let before = stamp(path).ok_or_else(|| format!("{} not found", path.display()))?;
     let mut doc = read_json(path)?;
     let mut servers = if paths.config.exists() { read_json(&paths.config)? } else { json!({}) };
@@ -469,12 +606,12 @@ fn import_once(client: Client, opts: &Options, path: &Path) -> Result<Option<Rep
     } else {
         path.with_extension(format!("json.bak-mcp-lazy-{}", now_utc().replace([' ', ':'], "-")))
     };
-    fs::copy(path, &backup).map_err(|e| format!("backup {}: {e}", backup.display()))?;
+    backup_file(path, &backup).map_err(|e| format!("backup {}: {e}", backup.display()))?;
     write_json(&paths.config, &servers)?;
     if stamp(path) != Some(before) {
         return Ok(None);
     }
-    write_json(path, &doc)?;
+    write_client_json(path, &doc)?;
     say(format!(
         "\nMoved {} to {}.\nBackup of the old file: {}\nRestart your {} sessions to use them.",
         servers_word(moved.len()),
@@ -489,8 +626,8 @@ fn servers_word(n: usize) -> String {
     if n == 1 { "1 server".into() } else { format!("{n} servers") }
 }
 
-fn list(arg: Option<&String>) -> Option<Vec<String>> {
-    arg.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+fn list(arg: &str) -> Vec<String> {
+    arg.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -502,9 +639,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--write" => opts.write = true,
-            "--only" => opts.only = list(it.next()),
-            "--except" => opts.except = list(it.next()).unwrap_or_default(),
-            "--file" => opts.file = it.next().map(PathBuf::from),
+            "--only" => opts.only = Some(list(&need_value("--only", it.next(), usage)?)),
+            "--except" => opts.except = list(&need_value("--except", it.next(), usage)?),
+            "--file" => opts.file = Some(PathBuf::from(need_value("--file", it.next(), usage)?)),
             other => return Err(format!("unknown option {other}; {usage}")),
         }
     }
@@ -531,6 +668,8 @@ pub fn load_settings(paths: &Paths) -> Settings {
         except: names("auto_import_except"),
     }
 }
+
+const AUTO_USAGE: &str = "usage: mcp-lazy auto-import off | CLIENT... [--except a,b]";
 
 /// `mcp-lazy auto-import [off | CLIENT... [--except a,b]]`: show, set or clear,
 /// and import right away for the clients turned on.
@@ -565,7 +704,7 @@ pub fn auto_import_cmd(args: &[String]) -> Result<(), String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--except" {
-            except = list(it.next());
+            except = Some(list(&need_value("--except", it.next(), AUTO_USAGE)?));
             continue;
         }
         let c = Client::parse(a).ok_or_else(|| format!("unknown client {a:?}: use {CLIENT_NAMES}"))?;
@@ -607,6 +746,35 @@ mod tests {
         assert_eq!(braces("Bearer $A_B and ${C}"), "Bearer ${A_B} and ${C}");
         assert_eq!(braces("cost $5 or $"), "cost $5 or $");
         assert_eq!(braces("ñ$X"), "ñ${X}");
+    }
+
+    #[test]
+    fn opencode_env_references_get_braces() {
+        assert_eq!(opencode_vars("{env:GH_TOKEN}"), "${GH_TOKEN}");
+        assert_eq!(opencode_vars("Bearer {env:A}/{env:B_2}"), "Bearer ${A}/${B_2}");
+        assert_eq!(opencode_vars("{file:~/.secret} and {{env:A}"), "{file:~/.secret} and {${A}");
+        assert_eq!(opencode_vars("plain"), "plain");
+        // Not a variable name: left as written.
+        assert_eq!(opencode_vars("{env:} {env:1A} {env:A B} {env:A"), "{env:} {env:1A} {env:A B} {env:A");
+        // opencode keeps `${` literally; mcp-lazy would expand it.
+        assert_eq!(opencode_vars("${HOME} x"), "$${HOME} x");
+        assert_eq!(opencode_vars("$${X}"), "$$${X}");
+
+        let ok = read_entry(
+            Client::Opencode,
+            &json!({"command": ["s", "{env:T}", "--n", 3, "${LIT}"], "environment": {"K": "{env:T}", "N": 1}}),
+        )
+        .unwrap();
+        assert_eq!(ok.args, [json!("${T}"), json!("--n"), json!(3), json!("$${LIT}")]);
+        assert_eq!((ok.env["K"].clone(), ok.env["N"].clone()), (json!("${T}"), json!(1)));
+        let ok = read_entry(Client::Opencode, &json!({"command": ["{env:BIN}"], "env": {"K": "{env:T}"}})).unwrap();
+        assert_eq!((ok.command.as_str(), ok.env["K"].clone()), ("${BIN}", json!("${T}")));
+        // `$` right before `{env:`: no way to say that in mcp-lazy's syntax, so the entry is skipped.
+        for entry in
+            [json!({"command": ["s", "${env:T}"]}), json!({"command": ["s"], "environment": {"K": "a${env:T}"}})]
+        {
+            assert!(read_entry(Client::Opencode, &entry).err().unwrap().contains("${env:"), "{entry}");
+        }
     }
 
     #[test]
@@ -698,5 +866,16 @@ mod tests {
             "h2": {"command": exe, "args": ["hub", "--only", "b"]}
         });
         assert!(wants(Client::Claude, two.clone(), "b") && !wants(Client::Claude, two, "s"));
+    }
+
+    #[test]
+    fn options_without_a_value_are_usage_errors() {
+        let run_with = |args: &[&str]| run(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).err().unwrap();
+        assert!(run_with(&["claude", "--only"]).starts_with("--only needs a value; usage: mcp-lazy import"));
+        assert!(run_with(&["claude", "--only", "--write"]).starts_with("--only needs a value"));
+        assert!(run_with(&["claude", "--only", ""]).starts_with("--only needs a value"));
+        assert!(run_with(&["claude", "--except", "--file", "x"]).starts_with("--except needs a value"));
+        assert!(run_with(&["claude", "--file"]).starts_with("--file needs a value"));
+        assert!(run_with(&["claude", "--write", "--file", "--only", "a"]).starts_with("--file needs a value"));
     }
 }

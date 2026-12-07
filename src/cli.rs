@@ -56,6 +56,7 @@ pub fn status(args: &[String]) -> Result<(), String> {
         _ => return Err("usage: mcp-lazy status [--json]".into()),
     };
     let paths = Paths::new()?;
+    transport::refused(&paths)?;
     let Ok(mut sock) = transport::connect(&paths) else {
         if as_json {
             println!("{}", json!({"running": false}));
@@ -83,6 +84,8 @@ pub fn status(args: &[String]) -> Result<(), String> {
         if sessions.len() == 1 { "" } else { "s" }
     );
     let mut rows: Vec<[String; 7]> = Vec::new();
+    // Servers that failed to start: (name, error), shown under the table.
+    let mut errors: Vec<(String, String)> = Vec::new();
     let mut total_kb = 0u64;
     // A shared server shows up once per session that uses it: count its memory once.
     let mut counted = std::collections::HashSet::new();
@@ -97,6 +100,9 @@ pub fn status(args: &[String]) -> Result<(), String> {
             for b in s["servers"].as_array().into_iter().flatten() {
                 add(b);
                 rows.push(row("hub", b["name"].as_str().unwrap_or("?"), b));
+                if let Some(e) = b["error"].as_str() {
+                    errors.push((b["name"].as_str().unwrap_or("?").to_string(), e.to_string()));
+                }
             }
         } else {
             add(s);
@@ -105,6 +111,9 @@ pub fn status(args: &[String]) -> Result<(), String> {
                 None => s["name"].as_str().unwrap_or("?").to_string(),
             };
             rows.push(row(kind, &name, s));
+            if let Some(e) = s["error"].as_str() {
+                errors.push((name, e.to_string()));
+            }
         }
     }
     if rows.is_empty() {
@@ -129,6 +138,12 @@ pub fn status(args: &[String]) -> Result<(), String> {
             })
             .collect();
         println!("{}", line.join("  ").trim_end());
+    }
+    if !errors.is_empty() {
+        println!();
+    }
+    for (name, e) in &errors {
+        println!("{name}: {}", e.replace('\n', "\n    "));
     }
     let running = rows.iter().filter(|r| r[2] == "running").count();
     println!("\n{running} of {} servers running, {} in total.", rows.len(), memory(Some(total_kb)));
@@ -167,7 +182,9 @@ pub fn warmup(args: &[String]) -> Result<(), String> {
                 continue;
             }
         };
+        let mut ok = true;
         for protocol in &protocols {
+            let proto = if protocols.len() > 1 { format!(" [{protocol}]") } else { String::new() };
             let path = cache::file_for(&paths.cache_dir, name, &spec, protocol);
             if force {
                 let _ = fs::remove_file(&path);
@@ -193,15 +210,16 @@ pub fn warmup(args: &[String]) -> Result<(), String> {
                     } else {
                         format!("probed in {:.1}s", t.elapsed().as_secs_f64())
                     };
-                    let proto = if protocols.len() > 1 { format!(" [{protocol}]") } else { String::new() };
                     println!("{name}{proto}: {what} ({how})");
                 }
                 Err(e) => {
-                    failed += 1;
-                    println!("{name}: {}", e.replace('\n', "\n    "));
+                    ok = false;
+                    println!("{name}{proto}: {}", e.replace('\n', "\n    "));
                 }
             }
         }
+        // Count servers, not probes: one per protocol version.
+        failed += usize::from(!ok);
     }
     if failed > 0 {
         return Err(format!("{failed} server(s) could not be probed"));
@@ -222,6 +240,7 @@ pub fn lifetime(cmd: &str, args: &[String]) -> Result<(), String> {
         return Err(format!("at most {}h", max / 3600));
     }
     let paths = Paths::new()?;
+    transport::refused(&paths)?;
     let mut sock = transport::connect(&paths).map_err(|_| "the mcp-lazy daemon is not running".to_string())?;
     let req = json!({"server": server, "action": cmd, "secs": secs});
     sock.write_all(format!("{CONTROL_HEADER}{req}\n").as_bytes()).map_err(|e| e.to_string())?;

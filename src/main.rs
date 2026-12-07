@@ -1,5 +1,6 @@
 //! mcp-lazy: start stdio MCP servers only when a tool is actually called.
 
+mod args;
 mod cache;
 mod cli;
 mod connect;
@@ -91,7 +92,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("mcp-lazy: {e}");
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("mcp-lazy: {e}\n"));
             ExitCode::FAILURE
         }
     }
