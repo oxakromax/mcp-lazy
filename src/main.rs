@@ -28,9 +28,10 @@ USAGE:
   mcp-lazy run [--idle-timeout SECS] [--] COMMAND [ARGS...]
                               the same for a server given right there, without
                               servers.json (uses the client's env and directory)
-  mcp-lazy hub [--only a,b] [--except a,b]
+  mcp-lazy hub [--only a,b] [--except a,b] [--search]
                               one MCP entry for all servers, tools named
-                              <server>__<tool>; picks up added servers
+                              <server>__<tool>; picks up added servers;
+                              --search offers only search_tools and call_tool
   mcp-lazy import CLIENT [--write] [--only a,b] [--except a,b] [--file PATH]
                               move a client's stdio servers to mcp-lazy
                               (shows what it would do unless --write); CLIENT:
