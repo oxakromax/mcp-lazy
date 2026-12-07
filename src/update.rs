@@ -230,17 +230,38 @@ fn curl(url: &str, to: Option<&Path>) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
+/// The HTTP status in a `curl -f` error ("The requested URL returned error: 403").
+fn http_status(err: &str) -> Option<u16> {
+    let rest = &err[err.find("returned error: ")? + "returned error: ".len()..];
+    rest.get(..3)?.parse().ok()
+}
+
+/// What a 403 or 429 from the GitHub API most likely means, and what to do about it.
+fn refused(code: u16, token: bool, err: &str) -> String {
+    let why = if token {
+        "with GITHUB_TOKEN set this is usually that token's own rate limit, or a token GitHub does not \
+accept (expired, or restricted by its organization); try again later, or with another token"
+    } else {
+        "this is usually GitHub's limit of 60 API requests an hour for callers without a token, shared by \
+everyone behind your IP address (common on shared networks, VPNs and CI); try again within the hour, \
+or give a GitHub token, which needs no scopes: GITHUB_TOKEN=... mcp-lazy update"
+    };
+    format!("GitHub refused the request (HTTP {code}): {why}. ({err})")
+}
+
 /// The latest release, or the one tagged `tag`.
 pub fn fetch_release(tag: Option<&str>) -> Result<Release, String> {
     let url = match tag {
         Some(t) => format!("{}/releases/tags/{t}", api_base()),
         None => format!("{}/releases/latest", api_base()),
     };
-    let body = curl(&url, None).map_err(|e| match tag {
-        None if e.contains("404") => "no release has been published yet (pre-releases are only installed \
-                                      with --version vX.Y.Z-rc.N)"
+    let token = env::var("GITHUB_TOKEN").is_ok_and(|t| !t.is_empty());
+    let body = curl(&url, None).map_err(|e| match (http_status(&e), tag) {
+        (Some(404), None) => "no release has been published yet (pre-releases are only installed \
+                              with --version vX.Y.Z-rc.N)"
             .to_string(),
-        Some(t) if e.contains("404") => format!("there is no release {t}"),
+        (Some(404), Some(t)) => format!("there is no release {t}"),
+        (Some(code @ (403 | 429)), _) => refused(code, token, &e),
         _ => e,
     })?;
     let v: Value = serde_json::from_slice(&body).map_err(|e| format!("{url}: {e}"))?;
@@ -529,6 +550,21 @@ mod tests {
         assert!(Version::parse("1.2").is_none());
         assert!(Version::parse("1.2.3.4").is_none());
         assert!(Version::parse("v1.x.3").is_none());
+    }
+
+    #[test]
+    fn a_refused_api_call_says_why() {
+        let e = "downloading https://api.github.com/x: curl: (22) The requested URL returned error: 403";
+        assert_eq!(http_status(e), Some(403));
+        assert_eq!(http_status("curl: (6) Could not resolve host"), None);
+        let anon = refused(403, false, e);
+        assert!(
+            anon.contains("60 API requests an hour") && anon.contains("GITHUB_TOKEN=... mcp-lazy update"),
+            "{anon}"
+        );
+        assert!(anon.ends_with("error: 403)"), "keeps curl's own message: {anon}");
+        let with = refused(429, true, e);
+        assert!(with.contains("HTTP 429") && with.contains("that token's own rate limit"), "{with}");
     }
 
     #[test]
