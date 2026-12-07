@@ -592,10 +592,13 @@ under `mcpServers`; VS Code: the same under `servers`, with `"type": "stdio"`.)
   call as `call_tool` and cannot show them itself; with
   an empty query it lists every tool's name and the start of its description.
   `call_tool` takes a tool's full `name` and its `arguments` and calls it, as if
-  the client had called it directly. The instructions explain both. Searching
-  reads the cached lists and starts no server; prompts and resources are offered
-  as usual. The two tools never change, so no `notifications/tools/list_changed`
-  is sent; a server added later shows up in searches right away.
+  the client had called it directly. The instructions explain both, and
+  `search_tools`' description lists every tool's name by server (servers with
+  the same tools share a line; past 16 000 characters only the counts), so the
+  agent knows what there is before it searches. Searching reads the cached
+  lists and starts no server; prompts and resources are offered as usual. When
+  the servers' tools change, `notifications/tools/list_changed` tells the client
+  to read that list again.
 
 ## Server lifetime
 

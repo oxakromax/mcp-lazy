@@ -711,7 +711,7 @@ fn the_search_hub_offers_two_tools_that_find_and_call_the_others() {
     w.servers(json!({"a": w.named("a", "one,link", false), "b": w.named("b", "two", false)}));
     let mut c = w.hub(&["--search"]);
     let init = c.init();
-    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], false);
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(
         instructions.contains("`search_tools`") && instructions.contains("## a\n\nfake server a"),
@@ -722,6 +722,8 @@ fn the_search_hub_offers_two_tools_that_find_and_call_the_others() {
         r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["search_tools", "call_tool"]);
     assert_eq!(r["result"]["tools"][0]["inputSchema"]["properties"]["server"]["enum"], json!(["a", "b"]));
+    let description = r["result"]["tools"][0]["description"].as_str().unwrap();
+    assert!(description.contains("- a: one, link\n- b: two"), "{description}");
     assert_eq!((w.starts_of("a"), w.starts_of("b")), (1, 1), "only the probes ran");
 
     let r = c.request(3, "tools/call", json!({"name": "search_tools", "arguments": {"query": "two"}}));
