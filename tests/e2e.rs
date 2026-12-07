@@ -1709,19 +1709,32 @@ fn a_session_too_far_behind_a_shared_server_is_disconnected() {
     let mut b = silent_session(&w, "api", "echo");
 
     // 16 MiB of progress for the silent session alone: far over its limit of 1 MiB.
-    let flood = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "burst",
-        "arguments": {"count": 256, "bytes": 65536}, "_meta": {"progressToken": "t"}}});
-    writeln!(b.get_mut(), "{flood}").unwrap();
+    let flood = |id: u64| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "burst",
+            "arguments": {"count": 256, "bytes": 65536}, "_meta": {"progressToken": format!("t{id}")}}})
+    };
+    let mut last = 11;
+    writeln!(b.get_mut(), "{}", flood(last)).unwrap();
     assert_eq!(pid_of(&a.call_text(3, "echo")), pid, "answered after the flood, by the same process");
-    assert!(wait_until(Duration::from_secs(10), || sessions(&w).len() == 1), "the silent session is gone");
-    assert!(w.log().contains("disconnected a session that does not read"), "{}", w.log());
+    // Only what the system does not buffer for the connection waits in the queue, and
+    // Windows buffers far more than Linux: flood again until the queue is over its limit.
+    let disconnected = || w.log().contains("disconnected a session that does not read");
+    while !wait_until(Duration::from_secs(3), disconnected) && last < 26 {
+        last += 1;
+        // Fails once the daemon has closed the connection.
+        let _ = writeln!(b.get_mut(), "{}", flood(last));
+    }
+    assert!(disconnected(), "{}", w.log());
+    let gone = wait_until(Duration::from_secs(10), || sessions(&w).len() == 1);
+    assert!(gone, "the silent session is gone: {:?}\n{}", sessions(&w), w.log());
     assert_eq!(sessions(&w)[0]["shared_by"], 1);
     assert_eq!(pid_of(&a.call_text(4, "echo")), pid, "the shared server stayed up for the other session");
 
     // Its connection was closed: reading it ends instead of waiting for more.
     let mut rest = Vec::new();
     let _ = b.read_to_end(&mut rest);
-    assert!(!String::from_utf8_lossy(&rest).contains("\"id\":3"), "its call was dropped, not answered");
+    let answered = String::from_utf8_lossy(&rest).contains(&format!("\"id\":{last}"));
+    assert!(!answered, "its last call was dropped, not answered");
     a.close();
 }
 
