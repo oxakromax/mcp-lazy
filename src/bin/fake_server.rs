@@ -17,6 +17,7 @@
 //! Tool `env` (argument `name`) answers `env NAME=value` and `argv` the server's arguments.
 //! `--extras` adds a `greet` prompt, the resource `fake://N/doc` and the
 //! template `fake://N/item/{id}`. `--crash MSG` writes MSG to stderr and exits.
+//! `--slow-start MS` waits that long before serving.
 //! `--spam N,LEN` writes N stderr lines of LEN bytes at start.
 //! `--child FILE` starts a child process that only sleeps (like the `node` that
 //! `npx` starts) and appends its pid to FILE. `--ignore-eof` keeps running after
@@ -47,6 +48,10 @@ fn main() {
     if let Some(marker) = env::var_os("FAKE_MCP_MARKER") {
         let mut f = fs::OpenOptions::new().create(true).append(true).open(marker).expect("marker");
         writeln!(f, "start {}", std::process::id()).expect("marker");
+    }
+    // `--slow-start MS`: a server that takes a while before it reads anything.
+    if let Some(ms) = args.iter().position(|a| a == "--slow-start").and_then(|i| args.get(i + 1)) {
+        thread::sleep(Duration::from_millis(ms.parse().expect("--slow-start MS")));
     }
     if let Some(msg) = args.iter().position(|a| a == "--crash").and_then(|i| args.get(i + 1)) {
         eprintln!("{msg}");

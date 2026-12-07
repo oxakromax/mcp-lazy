@@ -77,6 +77,14 @@ const SEARCH_TOOL: &str = "search_tools";
 const CALL_TOOL: &str = "call_tool";
 const SEARCH_LIMIT: usize = 8;
 const SEARCH_MAX: usize = 50;
+/// `search_tools` with keywords gives this much of each description.
+const SHORT_DESCRIPTION: usize = 160;
+/// How many tools `search_tools` describes in full at once.
+const DESCRIBE_MAX: usize = 10;
+/// In search mode, `initialize` waits at most this long for servers that are not cached yet
+/// (a new version probes them all again): clients such as Antigravity give up after 5 s.
+/// The others finish in the background; searches wait for them.
+const SEARCH_INIT_WAIT: Duration = Duration::from_secs(2);
 /// Past this size `list_tools` gives only how many tools each server has.
 const CATALOG_MAX: usize = 16_000;
 
@@ -203,13 +211,15 @@ fn search_tool_defs(servers: &[String]) -> Value {
         {
             "name": SEARCH_TOOL,
             "description": format!(
-                "Find tools of the hub's MCP servers by keywords (or exact names from `{LIST_TOOL}`); the best \
-    matches come back with their names, descriptions, input schemas and hints, ready for `{CALL_TOOL}`."
+                "Find tools of the hub's MCP servers. With `query` (keywords), the best matches come back short: \
+    name, first line of the description and hints (readOnlyHint, destructiveHint, ...). With `names` (full names, \
+    from a search or `{LIST_TOOL}`), those tools come back in full with their input schemas, ready for `{CALL_TOOL}`."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Keywords to look for in tool names and descriptions, e.g. \"send mail\" or \"plane workitem\"."},
+                    "names": {"type": "array", "items": {"type": "string"}, "maxItems": DESCRIBE_MAX, "description": "Full tool names (server__tool) to get in full, with their input schemas."},
                     "server": {"type": "string", "enum": servers, "description": "Only this server's tools."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": SEARCH_MAX, "description": format!("At most this many tools with a query (default {SEARCH_LIMIT}).")}
                 }
@@ -233,7 +243,45 @@ fn search_tool_defs(servers: &[String]) -> Value {
     ]})
 }
 
-/// The `search_tools` answer over `tools` (as `tools/list` gives them, prefixed).
+/// A tool as `search_tools` gives it: `full` adds the input schema (`names`), otherwise
+/// only the first line of the description, so a search stays short (Antigravity cuts
+/// tool results past a few KB). Both keep the server's boolean hints, which say whether
+/// the tool only reads or may change or delete things: call_tool cannot carry them to
+/// the client, so the agent gets them here.
+fn tool_entry(t: &Value, full: bool) -> Value {
+    let mut e = json!({"name": t["name"]});
+    let desc = t.get("description").and_then(Value::as_str).unwrap_or("");
+    e["description"] = if full {
+        json!(desc)
+    } else {
+        let first = desc.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let mut short: String = first.chars().take(SHORT_DESCRIPTION).collect();
+        if short.len() < first.len() {
+            short.push('…');
+        }
+        json!(short)
+    };
+    if full {
+        e["inputSchema"] = t.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"}));
+    }
+    let hints: serde_json::Map<String, Value> = t
+        .get("annotations")
+        .and_then(Value::as_object)
+        .map(|a| {
+            a.iter()
+                .filter(|(k, v)| k.ends_with("Hint") && v.is_boolean())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !hints.is_empty() {
+        e["annotations"] = Value::Object(hints);
+    }
+    e
+}
+
+/// The `search_tools` answer for keywords over `tools` (as `tools/list` gives them, prefixed):
+/// the best matches, short.
 fn search_tools(tools: &[Value], query: &str, server: Option<&str>, limit: usize) -> Value {
     let lower = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_lowercase();
     let in_server = |t: &&Value| {
@@ -246,18 +294,6 @@ fn search_tools(tools: &[Value], query: &str, server: Option<&str>, limit: usize
         .filter(|t| !t.is_empty())
         .map(String::from)
         .collect();
-    if terms.is_empty() {
-        let all: Vec<Value> = tools
-            .iter()
-            .filter(in_server)
-            .map(|t| {
-                let d = t.get("description").and_then(Value::as_str).unwrap_or("");
-                let first: String = d.lines().next().unwrap_or("").chars().take(120).collect();
-                json!({"name": t["name"], "description": first})
-            })
-            .collect();
-        return json!({"tools": all});
-    }
     let mut scored: Vec<(usize, usize, &Value)> = tools
         .iter()
         .filter(in_server)
@@ -277,26 +313,26 @@ fn search_tools(tools: &[Value], query: &str, server: Option<&str>, limit: usize
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let found: Vec<Value> = scored
-        .into_iter()
-        .take(limit.clamp(1, SEARCH_MAX))
-        .map(|(_, _, t)| {
-            let mut t = t.clone();
-            if let Some(o) = t.as_object_mut() {
-                o.retain(|k, _| matches!(k.as_str(), "name" | "description" | "inputSchema" | "annotations"));
-                // The server's hints say whether the tool only reads or may change or delete things;
-                // call_tool cannot carry them to the client, so the agent gets them here.
-                if let Some(a) = o.get_mut("annotations").and_then(Value::as_object_mut) {
-                    a.retain(|k, v| k.ends_with("Hint") && v.is_boolean());
-                }
-                if o.get("annotations").and_then(Value::as_object).is_some_and(|a| a.is_empty()) {
-                    o.remove("annotations");
-                }
-            }
-            t
-        })
-        .collect();
+    let found: Vec<Value> =
+        scored.into_iter().take(limit.clamp(1, SEARCH_MAX)).map(|(_, _, t)| tool_entry(t, false)).collect();
     json!({"tools": found})
+}
+
+/// The `search_tools` answer for `names`: those tools in full, and the names not found.
+fn describe_tools(tools: &[Value], names: &[String]) -> Value {
+    let mut found = Vec::new();
+    let mut unknown = Vec::new();
+    for n in names {
+        match tools.iter().find(|t| t.get("name").and_then(Value::as_str) == Some(n.as_str())) {
+            Some(t) => found.push(tool_entry(t, true)),
+            None => unknown.push(n.clone()),
+        }
+    }
+    let mut v = json!({"tools": found});
+    if !unknown.is_empty() {
+        v["unknown"] = json!(unknown);
+    }
+    v
 }
 
 /// A server name as it appears in tool names: `[A-Za-z0-9_-]` only.
@@ -383,6 +419,8 @@ struct BState {
     removed: bool,
     /// Kept up at least until then (`mcp_lazy_lifetime extend`, `mcp-lazy keep`).
     keep_until: Option<Instant>,
+    /// Its lists are being read from the cache or probed (see `sync`).
+    loading: bool,
 }
 
 struct Backend {
@@ -426,6 +464,7 @@ impl Backend {
             name,
             prefix,
             st: Mutex::new(BState {
+                loading: false,
                 spec,
                 cached: None,
                 live: None,
@@ -924,6 +963,10 @@ impl Hub {
     /// One server's items for a list method: from the running server if there
     /// is one (its list may have changed), else from the cache.
     fn items(&self, b: &Backend, method: &str, field: &str, deadline: Instant) -> Vec<Value> {
+        // Still being probed (search mode does not wait for it at `initialize`): wait here.
+        while lock(&b.st).loading && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
         let lists = b.lists();
         let Some(cached) = lists.get(method) else { return Vec::new() };
         if b.is_live() {
@@ -1066,29 +1109,52 @@ impl Hub {
         }
 
         // Cache hits are a file read; misses probe the server. In parallel, so one
-        // slow server does not hold up the rest.
-        let loads: Vec<_> = to_load
-            .into_iter()
-            .map(|(b, spec)| {
-                let d = Arc::clone(&self.d);
-                let params = params.clone();
-                thread::spawn(move || {
-                    let r = if periodic {
-                        d.cache.refresh(&d.paths.cache_dir, &b.name, &spec, &params, d.update_check)
-                    } else {
-                        d.cache.load(&d.paths.cache_dir, &b.name, &spec, &params).map(Some)
-                    };
-                    (b, r)
-                })
-            })
-            .collect();
-        for h in loads {
-            let Ok((b, r)) = h.join() else { continue };
-            match r {
-                Ok(Some(v)) => lock(&b.st).cached = Some(v),
-                Ok(None) => {}
-                Err(e) => log!("hub: {}: {e}", b.name),
+        // slow server does not hold up the rest. In search mode `initialize` waits only
+        // SEARCH_INIT_WAIT: the tools it lists do not depend on the servers' lists.
+        let (tx, rx) = mpsc::channel();
+        let mut pending = 0;
+        for (b, spec) in to_load {
+            {
+                let mut st = lock(&b.st);
+                if st.loading {
+                    continue;
+                }
+                st.loading = true;
             }
+            pending += 1;
+            let d = Arc::clone(&self.d);
+            let params = params.clone();
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let r = if periodic {
+                    d.cache.refresh(&d.paths.cache_dir, &b.name, &spec, &params, d.update_check)
+                } else {
+                    d.cache.load(&d.paths.cache_dir, &b.name, &spec, &params).map(Some)
+                };
+                {
+                    let mut st = lock(&b.st);
+                    match r {
+                        Ok(Some(v)) => st.cached = Some(v),
+                        Ok(None) => {}
+                        Err(e) => log!("hub: {}: {e}", b.name),
+                    }
+                    st.loading = false;
+                }
+                let _ = tx.send(());
+            });
+        }
+        drop(tx);
+        let deadline = (self.sel.search && !periodic).then(|| Instant::now() + SEARCH_INIT_WAIT);
+        while pending > 0 {
+            let done = match deadline {
+                Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())).is_ok(),
+                None => rx.recv().is_ok(),
+            };
+            if !done {
+                log!("hub: {pending} server(s) still loading; answering without waiting for them");
+                break;
+            }
+            pending -= 1;
         }
 
         let after: BTreeMap<String, Value> = self.active().iter().map(|b| (b.name.clone(), b.lists())).collect();
@@ -1142,19 +1208,35 @@ impl Hub {
     /// `search_tools`, in search mode.
     fn search_call(&self, id: &Value, msg: &Value) {
         let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
-        let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+        let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
         let server = args.get("server").and_then(Value::as_str).filter(|s| !s.is_empty());
         let limit = args.get("limit").and_then(Value::as_u64).map_or(SEARCH_LIMIT, |n| n as usize);
+        let names: Vec<String> = args
+            .get("names")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).take(DESCRIBE_MAX).collect())
+            .unwrap_or_default();
+        if names.is_empty() && query.is_empty() {
+            return self.list_call(id, msg);
+        }
         let merged = self.merged("tools/list");
         let tools = merged["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let found = search_tools(tools, query, server, limit);
+        if !names.is_empty() {
+            let found = describe_tools(tools, &names);
+            return self.reply(id, lifetime::text_result(&found.to_string(), false));
+        }
+        let mut found = search_tools(tools, query, server, limit);
         let text = if found["tools"].as_array().is_some_and(Vec::is_empty) {
             let servers: Vec<String> = self.active().iter().map(|b| b.prefix.clone()).collect();
             format!(
-                "No tool matches {query:?}. Try other or fewer keywords, or an empty query to list every tool. Servers: {}.",
+                "No tool matches {query:?}. Try other or fewer keywords (tool descriptions may be in another \
+language), or `{LIST_TOOL}` to see every tool's name. Servers: {}.",
                 servers.join(", ")
             )
         } else {
+            found["next"] = json!(format!(
+                "Call {SEARCH_TOOL} with names=[...] to get the input schemas of the tools you will use, then {CALL_TOOL}."
+            ));
             found.to_string()
         };
         self.reply(id, lifetime::text_result(&text, false));
@@ -1492,15 +1574,27 @@ mod tests {
         assert_eq!(names(search_tools(&tools, "send", None, 1)), ["mail__send"]);
         assert_eq!(names(search_tools(&tools, "zzz", None, 8)), Vec::<String>::new());
         let found = search_tools(&tools, "MAIL send", None, 1);
-        assert_eq!(found["tools"][0]["inputSchema"]["type"], "object");
+        assert!(found["tools"][0].get("inputSchema").is_none(), "short: schemas come with names");
         assert_eq!(found["tools"][0]["annotations"], json!({"destructiveHint": false, "readOnlyHint": false}));
-        assert!(found["tools"][0].get("_meta").is_none(), "only what calling it needs");
+        assert!(found["tools"][0].get("_meta").is_none(), "only what choosing it needs");
         let list = search_tools(&tools, "list", None, 1);
         assert!(list["tools"][0].get("annotations").is_none(), "no hints, no annotations");
-        // No query: every name, without schemas.
-        let all = search_tools(&tools, "  ", Some("mail"), 1);
-        assert_eq!(names(all.clone()), ["mail__send", "mail__list"]);
-        assert!(all["tools"][0].get("inputSchema").is_none());
+        let long = vec![json!({"name": "x__y", "description": format!("\n  {}\nsecond line", "w".repeat(300))})];
+        let short = search_tools(&long, "y", None, 1)["tools"][0]["description"].as_str().unwrap().to_string();
+        assert_eq!(short.chars().count(), SHORT_DESCRIPTION + 1, "{short}");
+        assert!(short.ends_with('…'));
+    }
+
+    #[test]
+    fn named_tools_come_in_full() {
+        let tools = vec![
+            json!({"name": "a__x", "description": "Line one.\nLine two.", "inputSchema": {"type": "object", "required": ["q"]}, "annotations": {"readOnlyHint": true}}),
+        ];
+        let v = describe_tools(&tools, &["a__x".into(), "a__nope".into()]);
+        assert_eq!(v["tools"][0]["description"], "Line one.\nLine two.");
+        assert_eq!(v["tools"][0]["inputSchema"]["required"], json!(["q"]));
+        assert_eq!(v["tools"][0]["annotations"], json!({"readOnlyHint": true}));
+        assert_eq!(v["unknown"], json!(["a__nope"]));
     }
 
     #[test]
