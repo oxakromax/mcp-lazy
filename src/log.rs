@@ -168,7 +168,8 @@ mod tests {
         assert!(cut.starts_with("éé"));
     }
 
-    #[cfg(unix)]
+    // /dev/full is Linux's: every write to it fails with "no space left".
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_failing_stderr_does_not_panic() {
         use std::os::fd::AsRawFd;

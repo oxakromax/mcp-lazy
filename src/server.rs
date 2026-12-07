@@ -238,7 +238,9 @@ pub fn spawn(name: &str, spec: &Spec) -> io::Result<(Server, BufReader<ChildStdo
     cmd.args(&spec.args).envs(&spec.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Its own process group: a signal meant for the daemon does not reach it.
     proc::own_process_group(&mut cmd);
-    if let Some(dir) = spec.cwd.as_ref().or(spec.session_cwd.as_ref()) {
+    // The session's directory may be gone by now (a deleted checkout): then the daemon's.
+    let session_dir = spec.session_cwd.as_ref().filter(|d| std::path::Path::new(d).is_dir());
+    if let Some(dir) = spec.cwd.as_ref().or(session_dir) {
         cmd.current_dir(dir);
     }
     let mut child = cmd.spawn()?;

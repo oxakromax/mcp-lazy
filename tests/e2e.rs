@@ -2263,15 +2263,16 @@ fn a_symlinked_runtime_dir_is_refused() {
 #[cfg(unix)]
 #[test]
 fn the_fallback_runtime_dir_is_created_private() {
-    let w = World::new("run-fallback");
+    // Short names: the socket's path must fit in the 103 bytes macOS allows.
+    let w = World::new("fb");
     w.servers(json!({"fake": w.fake(json!({}))}));
-    let tmp = w.root.join("tmp");
+    let tmp = w.root.join("t");
     fs::create_dir_all(&tmp).unwrap();
     let mut cmd = w.command("fake");
-    cmd.env_remove("XDG_RUNTIME_DIR").env("TMPDIR", &tmp).env("USER", "someone");
+    cmd.env_remove("XDG_RUNTIME_DIR").env("TMPDIR", &tmp).env("USER", "u");
     let mut c = w.spawn(cmd);
     c.init();
-    let run = tmp.join("mcp-lazy-someone");
+    let run = tmp.join("mcp-lazy-u");
     assert_eq!(mode_of(&run), 0o700);
     assert_eq!(mode_of(&file_in(&run, "sock").expect("the daemon listens there")) & 0o077, 0);
     assert_eq!(mode_of(&file_in(&run, "lock").expect("the daemon holds its lock there")), 0o600);
@@ -2345,7 +2346,8 @@ fn a_long_server_stderr_line_is_cut_in_the_log() {
     c.close();
 }
 
-#[cfg(unix)]
+// /dev/full is Linux's: every write to it fails with "no space left".
+#[cfg(target_os = "linux")]
 #[test]
 fn the_daemon_survives_a_log_that_cannot_be_written() {
     let w = World::new("log-full");

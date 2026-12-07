@@ -517,9 +517,9 @@ aws-mcp: initialize failed: {"code":-32603,"message":"You must specify a region.
 ```
 
 A server is `running`, `sleeping` (not running; the next call starts it),
-`starting` (hub only), or `failed`: it could not be started and asked for its
-lists, so the client gets none of its tools; the last error is shown under the
-table (`"error"` in `status --json`).
+`starting` (a call is waiting for it to answer `initialize`), or `failed`: it
+could not be started and asked for its lists, so the client gets none of its
+tools; the last error is shown under the table (`"error"` in `status --json`).
 
 Memory includes the server's child processes (an `npx` server is mostly its
 `node` child). It is read from `/proc`, so it shows `-` on systems without it.
