@@ -36,6 +36,8 @@ fn file_in(dir: &Path, extension: &str) -> Option<PathBuf> {
 
 impl World {
     fn new(test: &str) -> World {
+        // Keep labels short. With a macOS TMPDIR and a five-digit PID, a 17-byte
+        // label can fill all 104 bytes of sun_path before the terminating NUL.
         let root = std::env::temp_dir().join(format!("mcpl-{}-{test}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for d in ["config/mcp-lazy", "cache", "run"] {
@@ -1787,7 +1789,7 @@ fn a_session_that_stops_reading_does_not_stall_a_shared_server() {
 
 #[test]
 fn a_hub_that_stops_reading_does_not_stall_a_shared_server() {
-    a_silent_session_holds_up_nobody("shared-silent-hub", "@hub", "api__echo");
+    a_silent_session_holds_up_nobody("silent-hub", "@hub", "api__echo");
 }
 
 #[test]
@@ -1900,7 +1902,7 @@ fn subscriptions_survive_a_restart_of_a_shared_server() {
 
 #[test]
 fn a_subscribe_that_restarts_a_shared_server_is_sent_once() {
-    let w = shared_with_resources("shared-resub-once");
+    let w = shared_with_resources("resub-once");
     let mut a = w.client("api");
     a.init();
     let mut b = w.client("api");
