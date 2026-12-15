@@ -56,6 +56,10 @@ fn spec_hash(spec: &Spec) -> String {
     let mut h = DefaultHasher::new();
     env!("CARGO_PKG_VERSION").hash(&mut h);
     (&spec.command, &spec.args, &spec.env, &spec.cwd).hash(&mut h);
+    // A cached probe failure may include stderr from before capture was disabled.
+    if !spec.capture_stderr {
+        "no-stderr".hash(&mut h);
+    }
     if let Some(p) = proc::resolve_command(&spec.command) {
         hash_file(&mut h, &p);
     }

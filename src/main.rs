@@ -54,7 +54,7 @@ Servers are defined in servers.json: $XDG_CONFIG_HOME/mcp-lazy/ (Linux, macOS;
 usually ~/.config/mcp-lazy/) or %APPDATA%\\mcp-lazy\\ (Windows):
   { \"name\": { \"command\": \"...\", \"args\": [], \"env\": {}, \"cwd\": null,
                \"key_files\": [], \"idle_timeout\": 1800, \"lifetime_tool\": true,
-               \"shared\": false } }
+               \"shared\": false, \"capture_stderr\": true } }
 Strings may use ${VAR} (environment) and {file:PATH} (a file's contents).
 ";
 
