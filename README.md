@@ -247,6 +247,7 @@ Any stdio MCP server works: whatever you would put in your client's `command` an
 | field | meaning |
 |---|---|
 | `command`, `args`, `env` | how to start the real server |
+| `capture_stderr` | Set to `false` to discard this server's stderr at launch if it may contain sensitive data. This removes stderr from logs and error replies, including hints based on it. Defaults to `true`. |
 | `cwd` | the directory it starts in. Without it, a server starts where the client session that uses it was opened (the directory the client ran `mcp-lazy connect` or `hub` in), as the client itself would have started it; a [`shared`](#shared-servers) server, which serves sessions from anywhere, starts in your home directory |
 | `key_files` | extra files whose change means "the server was updated", for when the command itself does not change (a wrapper script, a launcher, an install record) |
 | `idle_timeout` | seconds without traffic before the real server is stopped; default `1800`; `0` keeps it until the session ends |
@@ -752,7 +753,9 @@ Everything runs as your user, and only your user can talk to the daemon:
 
 **Where is the log?** `~/.cache/mcp-lazy/daemon.log` (on Windows
 `%LOCALAPPDATA%\mcp-lazy\daemon.log`) has the daemon's messages
-and every server's stderr (a line over 4 KiB is cut). When the log is over 5 MB,
+and server stderr unless `capture_stderr` is disabled (a line over 4 KiB is cut).
+The setting applies to new server processes. It leaves existing logs and MCP messages unchanged.
+When the log is over 5 MB,
 at daemon start or while the daemon runs, it is moved to `daemon.log.1`. A write
 error on the log (a full disk) is ignored, never fatal. The daemons of different
 `servers.json` files share it; each one's `listening on ... (servers: FILE)` line

@@ -910,6 +910,22 @@ fn secrets_expand_from_env_and_files() {
 }
 
 #[test]
+fn disabled_stderr_capture_keeps_diagnostics_out_of_logs_and_replies() {
+    let w = World::new("quiet");
+    w.servers(json!({
+        "quiet": w.fake(json!({"args": ["--crash", "invalid token: private-diagnostic"], "capture_stderr": false}))
+    }));
+    let mut c = w.client("quiet");
+    let r = c.request(1, "initialize", init_params());
+    assert_eq!(w.starts(), 1);
+    assert!(r["error"]["message"].as_str().unwrap().contains("the server closed its output"), "{r}");
+    assert!(!r.to_string().contains("authentication failed"), "{r}");
+    assert!(!r.to_string().contains("private-diagnostic"), "{r}");
+    c.close();
+    assert!(!w.log().contains("private-diagnostic"), "{}", w.log());
+}
+
+#[test]
 fn a_crashing_server_reports_its_stderr_and_a_hint() {
     let w = World::new("crash");
     w.servers(json!({

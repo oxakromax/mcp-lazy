@@ -29,6 +29,8 @@ pub struct Spec {
     pub base_env: Option<BTreeMap<String, String>>,
     /// Offer the `mcp_lazy_lifetime` tool for this server (the default).
     pub lifetime_tool: bool,
+    /// Collect server stderr for the daemon log and failure diagnostics.
+    pub capture_stderr: bool,
     /// One process for every session that uses it (see `shared.rs`).
     pub shared: bool,
     /// Where to start when `cwd` is not set: the directory of the `connect` or
@@ -186,6 +188,11 @@ impl Spec {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err("`shared` must be true or false".into()),
         };
+        let capture_stderr = match obj.get("capture_stderr") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("`capture_stderr` must be true or false".into()),
+        };
         Ok(Spec {
             command,
             args,
@@ -195,6 +202,7 @@ impl Spec {
             idle_timeout,
             base_env: None,
             lifetime_tool,
+            capture_stderr,
             shared,
             session_cwd: None,
         })
@@ -235,7 +243,8 @@ pub fn spawn(name: &str, spec: &Spec) -> io::Result<(Server, BufReader<ChildStdo
     if let Some(base) = &spec.base_env {
         cmd.env_clear().envs(base);
     }
-    cmd.args(&spec.args).envs(&spec.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let stderr = if spec.capture_stderr { Stdio::piped() } else { Stdio::null() };
+    cmd.args(&spec.args).envs(&spec.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr);
     // Its own process group: a signal meant for the daemon does not reach it.
     proc::own_process_group(&mut cmd);
     // The session's directory may be gone by now (a deleted checkout): then the daemon's.
@@ -247,9 +256,9 @@ pub fn spawn(name: &str, spec: &Spec) -> io::Result<(Server, BufReader<ChildStdo
     let group = Arc::new(proc::Group::of(&child));
     let stdin = child.stdin.take().ok_or_else(|| io::Error::other("no stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| io::Error::other("no stdout"))?;
-    let stderr = child.stderr.take().ok_or_else(|| io::Error::other("no stderr"))?;
     let tail = Arc::new(StderrTail::default());
-    {
+    if spec.capture_stderr {
+        let stderr = child.stderr.take().ok_or_else(|| io::Error::other("no stderr"))?;
         let tail = Arc::clone(&tail);
         let name = name.to_string();
         thread::spawn(move || {
@@ -278,6 +287,8 @@ pub fn spawn(name: &str, spec: &Spec) -> io::Result<(Server, BufReader<ChildStdo
             *tail.done.lock().unwrap_or_else(|p| p.into_inner()) = true;
             tail.ended.notify_all();
         });
+    } else {
+        *tail.done.lock().unwrap_or_else(|p| p.into_inner()) = true;
     }
     Ok((Server { child: Arc::new(Mutex::new(child)), group, stdin, stderr: tail }, BufReader::new(stdout)))
 }
@@ -398,7 +409,7 @@ pub fn hint(what: &str, stderr: &[String]) -> Option<&'static str> {
     } else if has(&["address already in use", "eaddrinuse"]) {
         Some("a port the server needs is taken; another copy may be running")
     } else if has(&["the server closed its output"]) {
-        Some("the server exited during start-up; its stderr above usually says why")
+        Some("the server exited during start-up. Check its command and environment")
     } else if has(&["did not answer `initialize`"]) {
         Some(
             "the server started but stayed silent: it may be waiting for the network, a login or an answer on its terminal; run its command by hand to see",
@@ -593,6 +604,12 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_stderr_requires_a_boolean() {
+        let v = serde_json::json!({"command":"demo","capture_stderr":"false"});
+        assert!(Spec::from_json(&v).unwrap_err().contains("capture_stderr"));
+    }
 
     fn vars(k: &str) -> Option<String> {
         match k {
