@@ -409,7 +409,11 @@ pub fn hint(what: &str, stderr: &[String]) -> Option<&'static str> {
     } else if has(&["address already in use", "eaddrinuse"]) {
         Some("a port the server needs is taken; another copy may be running")
     } else if has(&["the server closed its output"]) {
-        Some("the server exited during start-up. Check its command and environment")
+        Some(if stderr.is_empty() {
+            "the server exited during start-up; check its command and environment"
+        } else {
+            "the server exited during start-up; its stderr below usually says why"
+        })
     } else if has(&["did not answer `initialize`"]) {
         Some(
             "the server started but stayed silent: it may be waiting for the network, a login or an answer on its terminal; run its command by hand to see",
@@ -659,6 +663,10 @@ mod tests {
                 .contains("dependencies")
         );
         assert!(hint("x", &["Error: API_KEY environment variable is required".into()]).unwrap().contains("setting"));
+        // Only a server that wrote to stderr (and has it captured) is sent there.
+        let closed = "the server closed its output";
+        assert!(hint(closed, &["boom".into()]).unwrap().contains("stderr"));
+        assert!(!hint(closed, &[]).unwrap().contains("stderr"));
         assert_eq!(hint("something odd", &[]), None);
         let windows = "cannot start `/nonexistent/x`: The system cannot find the path specified. (os error 3)";
         assert!(hint(windows, &[]).unwrap().contains("not found"));
