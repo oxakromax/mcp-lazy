@@ -985,12 +985,11 @@ fn handle(conn: Pending, d: Arc<Daemon>) {
 fn auto_import_loop(d: &Daemon) {
     let every = env_secs("MCP_LAZY_AUTO_IMPORT_CHECK", 15).max(Duration::from_secs(1));
     let mut seen: BTreeMap<&'static str, Option<(std::time::SystemTime, u64)>> = BTreeMap::new();
-    let stamp = import::stamp;
     loop {
         let settings = import::load_settings(&d.paths);
         for client in settings.auto_import {
             let Ok(path) = client.default_path() else { continue };
-            let now = stamp(&path);
+            let now = import::stamp(&path);
             if now.is_none() || seen.get(client.name()) == Some(&now) {
                 continue;
             }
@@ -1006,7 +1005,8 @@ fn auto_import_loop(d: &Daemon) {
                 Ok(_) => {}
                 Err(e) => log!("auto-import: {}: {e}", client.name()),
             }
-            seen.insert(client.name(), stamp(&path));
+            // As it was before the import: a change made meanwhile is looked at next time.
+            seen.insert(client.name(), now);
         }
         thread::sleep(every);
     }

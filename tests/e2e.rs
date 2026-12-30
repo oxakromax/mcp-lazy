@@ -1356,7 +1356,9 @@ fn auto_import_moves_a_server_added_while_the_daemon_runs() {
     assert!(moved, "not imported: {}\n{}", read(&claude), w.log());
     assert_eq!(read(&claude)["numStartups"], 3, "the rest of the file is untouched");
     assert_eq!(read(&w.root.join("config/mcp-lazy/servers.json"))["late"]["args"], json!(["--tools", "l"]));
-    assert!(w.log().contains("auto-import: claude: moved late"), "{}", w.log());
+    // Logged after the file is rewritten.
+    let logged = || w.log().contains("auto-import: claude: moved late");
+    assert!(wait_until(Duration::from_secs(5), logged), "{}", w.log());
     assert!(w.root.join(".claude.json.bak-mcp-lazy-auto").exists());
     c.close();
 }
